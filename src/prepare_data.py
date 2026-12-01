@@ -820,18 +820,48 @@ def write_kuatia_component(
             selection = {'id': doc_id, 'source': spec.name, 'tokens': doc_tokens}
             if row.get('url'):
                 selection['url'] = row['url']
-            source_corpus = row.get('source_corpus') or row.get('corpus')
-            corpus_id = row.get('corpus_id')
-            if source_corpus is None:
-                source_corpus = corpus_id
+            raw_source_corpus = row.get('source_corpus') or row.get('corpus')
+            raw_corpus_id = row.get('corpus_id')
+            source_corpus = (
+                str(raw_source_corpus).strip()
+                if raw_source_corpus is not None
+                else ''
+            )
+            source_corpus = source_corpus or None
+            corpus_id = (
+                str(raw_corpus_id).strip() if raw_corpus_id is not None else ''
+            )
+            corpus_id = corpus_id or None
             if corpus_id_by_name is not None:
-                if not source_corpus or source_corpus not in corpus_id_by_name:
+                mapped_corpus = next(
+                    (
+                        candidate
+                        for candidate in (source_corpus, corpus_id)
+                        if candidate and candidate in corpus_id_by_name
+                    ),
+                    None,
+                )
+                if mapped_corpus is None:
+                    diagnostic_metadata = {
+                        key: row.get(key)
+                        for key in (
+                            'source_corpus',
+                            'corpus',
+                            'corpus_id',
+                            'corpus_file',
+                            '_upstream_split',
+                        )
+                        if key in row
+                    }
                     raise ValueError(
-                        f'Unknown Kuatia corpus {source_corpus!r} in '
-                        f'{spec.dataset}/{spec.config}; update the datasets mapping '
-                        'in data/kuatia_config.yaml.'
+                        f'Cannot map Kuatia corpus for row {doc_id!r} in '
+                        f'{spec.dataset}/{spec.config}; metadata='
+                        f'{diagnostic_metadata!r}. Add a mapping in '
+                        'data/kuatia_config.yaml or correct the source metadata.'
                     )
-                corpus_id = corpus_id_by_name[source_corpus]
+                corpus_id = corpus_id_by_name[mapped_corpus]
+                if source_corpus is None:
+                    source_corpus = mapped_corpus
             corpus_id = corpus_id or source_corpus
             if source_corpus:
                 selection['corpus'] = source_corpus

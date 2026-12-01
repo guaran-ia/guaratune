@@ -265,7 +265,8 @@ def test_kuatia_component_records_nature_source_and_upstream_split(
         {
             "id": "same-id",
             "text": "natural words",
-            "corpus": "Ancora",
+            "corpus": "",
+            "corpus_id": "ancora",
             "nature": "natural",
             "_upstream_split": "train",
         },
@@ -306,6 +307,7 @@ def test_kuatia_component_records_nature_source_and_upstream_split(
     assert stats.documents == 2
     assert [entry["nature"] for entry in entries] == ["natural", "synthetic"]
     assert [entry["corpus_id"] for entry in entries] == ["ancora", "ancora"]
+    assert entries[0]["corpus"] == "ancora"
     assert [entry["local_split"] for entry in entries] == ["train", "train"]
     assert [entry["upstream_split"] for entry in entries] == [
         "train",
