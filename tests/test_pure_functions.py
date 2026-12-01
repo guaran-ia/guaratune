@@ -197,6 +197,7 @@ def test_load_stream_flattens_all_upstream_splits(
 
     assert calls == [("guaran-ia/kuatia", {
         "streaming": True,
+        "token": True,
         "name": "compiled_full",
         "revision": "deadbeef",
     })]
@@ -206,6 +207,30 @@ def test_load_stream_flattens_all_upstream_splits(
         ("t1", "train"),
         ("v1", "validation"),
     ]
+
+
+def test_load_stream_explains_gated_dataset_authentication(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_load_dataset(dataset: str, **kwargs: object) -> object:
+        raise RuntimeError(
+            f"Dataset '{dataset}' is a gated dataset on the Hub. You must be authenticated."
+        )
+
+    monkeypatch.setattr(prepare_data, "load_dataset", fake_load_dataset)
+    spec = prepare_data.SourceSpec(
+        name="kuatia",
+        dataset="guaran-ia/kuatia",
+        config="compiled_full",
+        split="all",
+        text_column="text",
+        id_column="id",
+        loader="datasets",
+        revision="deadbeef",
+    )
+
+    with pytest.raises(RuntimeError, match="Accept its access conditions"):
+        prepare_data.load_stream(spec, shuffle=False, seed=0, buffer_size=1)
 
 
 def test_kuatia_component_records_nature_source_and_upstream_split(

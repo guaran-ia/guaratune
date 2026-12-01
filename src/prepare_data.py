@@ -522,7 +522,7 @@ def load_stream(
     if spec.loader == 'hf_parquet':
         return load_hf_parquet_stream(spec, shuffle=shuffle, seed=seed)
 
-    kwargs: dict[str, Any] = {'streaming': True}
+    kwargs: dict[str, Any] = {'streaming': True, 'token': True}
     if spec.split != 'all':
         kwargs['split'] = spec.split or 'train'
     if spec.config:
@@ -530,7 +530,17 @@ def load_stream(
     if spec.revision:
         kwargs['revision'] = spec.revision
 
-    dataset = load_dataset(spec.dataset, **kwargs)
+    try:
+        dataset = load_dataset(spec.dataset, **kwargs)
+    except Exception as exc:
+        if 'gated dataset' in str(exc).lower() or 'gated' in str(exc).lower():
+            raise RuntimeError(
+                f'Cannot access gated dataset {spec.dataset}. Accept its access '
+                'conditions on the Hugging Face dataset page, then authenticate '
+                'this environment with `hf auth login` or the HF_TOKEN environment '
+                'variable.'
+            ) from exc
+        raise
     if shuffle and hasattr(dataset, 'shuffle'):
         shuffle_kwargs: dict[str, Any] = {'seed': seed}
         if 'buffer_size' in inspect.signature(dataset.shuffle).parameters:
@@ -3144,7 +3154,9 @@ def preflight(specs: list[SourceSpec]) -> None:
         print(f'  revision: {spec.revision or "default"}')
         try:
             config_kwargs = {'revision': spec.revision} if spec.revision else {}
-            configs = get_dataset_config_names(spec.dataset, **config_kwargs)  # type: ignore
+            configs = get_dataset_config_names(
+                spec.dataset, token=True, **config_kwargs
+            )  # type: ignore
             if len(configs) > 1:
                 print(f'  configs: {configs[:10]}{" ..." if len(configs) > 10 else ""}')
         except Exception as exc:
@@ -3181,10 +3193,15 @@ def preflight(specs: list[SourceSpec]) -> None:
             try:
                 builder = (
                     load_dataset_builder(
-                        spec.dataset, spec.config, revision=spec.revision
+                        spec.dataset,
+                        spec.config,
+                        revision=spec.revision,
+                        token=True,
                     )
                     if spec.config
-                    else load_dataset_builder(spec.dataset, revision=spec.revision)
+                    else load_dataset_builder(
+                        spec.dataset, revision=spec.revision, token=True
+                    )
                 )
                 print(f'  config: {builder.config.name}')
                 print(f'  splits: {builder.info.splits}')
