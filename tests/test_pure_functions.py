@@ -319,6 +319,16 @@ def test_kuatia_component_records_nature_source_and_upstream_split(
     ]
 
 
+def test_kuatia_corpus_can_be_inferred_from_row_id_prefix() -> None:
+    assert prepare_data.kuatia_corpus_from_row_id(
+        "guarania-scraped_0",
+        {"Scraped": "guarania-scraped", "guarania-scraped": "guarania-scraped"},
+    ) == "guarania-scraped"
+    assert prepare_data.kuatia_corpus_from_row_id(
+        "unknown_0", {"Scraped": "guarania-scraped"}
+    ) is None
+
+
 def test_kuatia_manifest_record_filter_uses_local_corpus_and_nature(
     tmp_path: Path,
 ) -> None:

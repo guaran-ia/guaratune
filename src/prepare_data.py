@@ -741,6 +741,22 @@ def source_row_id(
     return row_id(row, source_name, spec.id_column, index)
 
 
+def kuatia_corpus_from_row_id(
+    value: Any, corpus_id_by_name: dict[str, str]
+) -> str | None:
+    """Infer a configured corpus alias from a source id prefix."""
+    if value is None:
+        return None
+    identifier = str(value).strip()
+    matches = [
+        alias
+        for alias in corpus_id_by_name
+        if identifier == alias
+        or any(identifier.startswith(f'{alias}{separator}') for separator in '_:/')
+    ]
+    return max(matches, key=len) if matches else None
+
+
 def write_jsonl(path: str, rows: Iterable[dict[str, Any]]) -> None:
     """Write dictionaries as UTF-8 JSONL records.
 
@@ -841,6 +857,11 @@ def write_kuatia_component(
                     ),
                     None,
                 )
+                if mapped_corpus is None:
+                    row_identifier = row.get(spec.id_column or 'id')
+                    mapped_corpus = kuatia_corpus_from_row_id(
+                        row_identifier, corpus_id_by_name
+                    )
                 if mapped_corpus is None:
                     diagnostic_metadata = {
                         key: row.get(key)
