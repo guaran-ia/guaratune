@@ -77,6 +77,15 @@ datasets:
   - name: AmericasNLI
     corpus_id: americasnli
 
+  - name: AmericasNLP 2022
+    corpus_id: americasnlp2022
+
+  - name: AmericasNLP 2023
+    corpus_id: americasnlp2023
+
+  - name: AmericasNLP 2024
+    corpus_id: americasnlp2024
+
   - name: Ancora
     corpus_id: ancora
 
@@ -110,6 +119,9 @@ datasets:
   - name: Flores-200
     corpus_id: flores-200
 
+  - name: Glot500
+    corpus_id: glot500
+
   - name: Gn-multi-affective-alpaca
     corpus_id: gn-multi-affective-alpaca
   
@@ -139,6 +151,9 @@ datasets:
   
   - name: MadLad-400
     corpus_id: madlad400
+
+  - name: Mala-monolingual-split
+    corpus_id: mala-monolingual-split
 
   - name: mOSCAR
     corpus_id: moscar

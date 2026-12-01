@@ -14,21 +14,55 @@ import hashlib
 import inspect
 import json
 import os
-import pyarrow.parquet as pq
 import random
 import shutil
 import yaml
 
 from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass, replace
-from datasets import get_dataset_config_names, load_dataset, load_dataset_builder
 from datetime import UTC, datetime
-from huggingface_hub import HfApi
-from transformers import AutoTokenizer, PreTrainedTokenizerBase
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase
 
 
 SELECTION_SUFFIX = '.selection.jsonl.gz'
+
+
+def load_dataset(*args: Any, **kwargs: Any) -> Any:
+    """Load datasets lazily so lightweight test and utility imports stay small."""
+    from datasets import load_dataset as datasets_load_dataset
+
+    return datasets_load_dataset(*args, **kwargs)
+
+
+def get_dataset_config_names(*args: Any, **kwargs: Any) -> Any:
+    from datasets import get_dataset_config_names as datasets_get_config_names
+
+    return datasets_get_config_names(*args, **kwargs)
+
+
+def load_dataset_builder(*args: Any, **kwargs: Any) -> Any:
+    from datasets import load_dataset_builder as datasets_load_dataset_builder
+
+    return datasets_load_dataset_builder(*args, **kwargs)
+
+
+def HfApi(*args: Any, **kwargs: Any) -> Any:
+    from huggingface_hub import HfApi as HubApi
+
+    return HubApi(*args, **kwargs)
+
+
+class AutoTokenizer:
+    """Lazy proxy for Transformers' tokenizer factory."""
+
+    @staticmethod
+    def from_pretrained(*args: Any, **kwargs: Any) -> Any:
+        from transformers import AutoTokenizer as TransformersAutoTokenizer
+
+        return TransformersAutoTokenizer.from_pretrained(*args, **kwargs)
 
 
 @dataclass(frozen=True)
@@ -536,6 +570,8 @@ def load_hf_parquet_stream(
         raise ValueError(
             f'{spec.name} uses hf_parquet loader but has no config/path prefix.'
         )
+
+    import pyarrow.parquet as pq
 
     api = HfApi()
     files = [
@@ -3116,6 +3152,8 @@ def preflight(specs: list[SourceSpec]) -> None:
 
         if spec.loader == 'hf_parquet':
             try:
+                import pyarrow.parquet as pq
+
                 api = HfApi()
                 files = [
                     item
