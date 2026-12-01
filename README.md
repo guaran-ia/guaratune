@@ -192,17 +192,14 @@ can also be run step by step.
 
 ### 1. Data preparation
 
-To prevent training and validation leakage, the Kuatia train and validation splits were defined manually in `data/kuatia_config.yaml`. Before splitting, we excluded corpora included 
-in Kuatia but intended for benchmarking, such as Flores-200, Belebele, and MultiWikiQA, as well as the instruction-tuning corpus Alpaca. We also excluded the AmericasNLP corpora, [Glot500](https://huggingface.co/datasets/cis-lmu/Glot500), and [MaLA-monolingual](https://huggingface.co/datasets/MaLA-LM/mala-monolingual-split) because they are sourced from Flores-200, which provides 
-the passages used in the Belebele benchmark.
+To prevent training and validation leakage, the pipeline loads Kuatia's `compiled_full` subset and reads its records across the upstream splits. Project-level source assignments in `data/kuatia_config.yaml` determine how each corpus is assigned because some upstream split labels are incorrect. Kuatia 2.0's `nature` field determines whether each document is natural or synthetic. Test, instruction, and excluded sources are not added to CPT corpora. See the [Kuatia dataset card](https://huggingface.co/datasets/guaran-ia/kuatia) for its subset and metadata description.
 
 To avoid "catastrophic forgetting" where the model forgets its old knowledge as 
 it learns new things, CPT is proposed to be conducted through several data mixture
-configurations that combine Guarani with Spanish and English. A refined 
-version of [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu), 
-the collection of high-quality educational web pages developed by Hugging Face, is 
-used to include English in the training process. Similarly, a refined version of the 
-Spanish translation of [FineWeb-Edu](https://huggingface.co/datasets/TokenHaven/FineWeb-Edu-Spanish), is used in some configurations of the training set, as shown below
+configurations that combine Guarani with Spanish and English. The refined
+[English FineWeb-Edu](https://huggingface.co/datasets/guaran-ia/fineweb-edu-refined)
+and [Spanish FineWeb-Edu](https://huggingface.co/datasets/guaran-ia/fineweb-edu-es-refined)
+variants are used in the training mixtures below.
 
 - `C1_kuatia`: Kuatia.
 - `C2_kuatia_no_synthetic`: Kuatia but excluding synthetic documents.
@@ -218,6 +215,9 @@ The configured percentages are approximate token proportions: the sampler keeps 
 documents and stops after reaching the requested proportion, so the final token count can 
 be slightly above the requested amount. Train and validation FineWeb-Edu selections are 
 stored separately so the same selected document is not used in both splits.
+Before sampling FineWeb selections, preparation scans each configured source and
+reports its usable document, word, and tokenizer-token totals. It fails if the
+combined train and validation token quotas cannot be met.
 
 > [!IMPORTANT]  
 > The data preparation procedure is config-backed and can be executed by running 

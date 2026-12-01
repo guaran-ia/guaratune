@@ -25,8 +25,8 @@ revision; the resulting artifact can change after this notice is published.
 | Artifact | Pinned revision | License or terms | Attribution | Redistribution |
 | --- | --- | --- | --- | --- |
 | [Kuatia](https://huggingface.co/datasets/guaran-ia/kuatia) (`guaran-ia/kuatia`, `compiled_full`) | [`5045d1bd67d2ea6d40d9c2a30d109ddc0a508a94`](https://huggingface.co/datasets/guaran-ia/kuatia/tree/5045d1bd67d2ea6d40d9c2a30d109ddc0a508a94) | CC-BY-4.0 | Guaran-IA / Kuatia. | Not included or redistributed. |
-| [FineWeb-Edu Translated](https://huggingface.co/datasets/Helsinki-NLP/fineweb-edu-translated) (`spa`) | [`d82b075a4a8152727b232876aade2ade003e12b9`](https://huggingface.co/datasets/Helsinki-NLP/fineweb-edu-translated/tree/d82b075a4a8152727b232876aade2ade003e12b9) | [ODC-BY 1.0](https://opendatacommons.org/licenses/by/1-0/) | Helsinki-NLP, FineWeb-Edu Translated. | Not included or redistributed. |
-| [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) | [`87f09149ef4734204d70ed1d046ddc9ca3f2b8f9`](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu/tree/87f09149ef4734204d70ed1d046ddc9ca3f2b8f9) | [ODC-BY 1.0](https://opendatacommons.org/licenses/by/1-0/) | Hugging Face FineWeb team, FineWeb-Edu. | Not included or redistributed. |
+| [FineWeb-Edu refined (Spanish)](https://huggingface.co/datasets/guaran-ia/fineweb-edu-es-refined) | `main` (resolved commit recorded by preparation) | See dataset card; derived from FineWeb-Edu. | Guaran-IA; see upstream FineWeb-Edu attribution. | Not included or redistributed. |
+| [FineWeb-Edu refined](https://huggingface.co/datasets/guaran-ia/fineweb-edu-refined) | `main` (resolved commit recorded by preparation) | See dataset card; derived from FineWeb-Edu. | Guaran-IA; see upstream FineWeb-Edu attribution. | Not included or redistributed. |
 
 ## Evaluation Data
 

@@ -36,7 +36,7 @@ class SourceSpec:
     name: str
     dataset: str
     config: str | None
-    split: str
+    split: str | None
     text_column: str
     id_column: str | None
     loader: str
@@ -146,12 +146,16 @@ def source_specs_from_config(config: dict[str, Any]) -> dict[str, SourceSpec]:
         specs[key] = SourceSpec(
             name=source.get('name', key),
             dataset=source['dataset'],
-            config=optional_config(source.get('config')),
-            split=source.get('split', 'train'),
+            config=optional_config(source.get('config') or source.get('version')),
+            split=optional_config(source.get('split', 'train')),
             text_column=source.get('text_column', 'text'),
             id_column=optional_config(source.get('id_column', 'id')),
             loader=source.get('loader', 'datasets'),
-            revision=optional_config(source.get('revision')),
+            revision=optional_config(
+                source.get('revision')
+                or source.get('commit_id')
+                or source.get('requested_revision')
+            ),
         )
 
     return specs
@@ -484,19 +488,30 @@ def load_stream(
     if spec.loader == 'hf_parquet':
         return load_hf_parquet_stream(spec, shuffle=shuffle, seed=seed)
 
-    kwargs: dict[str, Any] = {'split': spec.split, 'streaming': True}
+    kwargs: dict[str, Any] = {'streaming': True}
+    if spec.split != 'all':
+        kwargs['split'] = spec.split or 'train'
     if spec.config:
         kwargs['name'] = spec.config
     if spec.revision:
         kwargs['revision'] = spec.revision
 
     dataset = load_dataset(spec.dataset, **kwargs)
-    if shuffle:
+    if shuffle and hasattr(dataset, 'shuffle'):
         shuffle_kwargs: dict[str, Any] = {'seed': seed}
         if 'buffer_size' in inspect.signature(dataset.shuffle).parameters:
             shuffle_kwargs['buffer_size'] = buffer_size
-
         dataset = dataset.shuffle(**shuffle_kwargs)
+
+    if spec.split == 'all':
+        split_datasets = dataset
+
+        def all_split_rows() -> Iterator[dict[str, Any]]:
+            for split_name in sorted(split_datasets):
+                for row in split_datasets[split_name]:
+                    yield {**row, '_upstream_split': split_name}
+
+        dataset = all_split_rows()
     return dataset  # type: ignore
 
 
@@ -629,6 +644,17 @@ def row_id(row: dict[str, Any], source: str, id_column: str | None, index: int) 
     return f'{source}:row-{index}'
 
 
+def source_row_id(
+    row: dict[str, Any], spec: SourceSpec, index: int
+) -> str:
+    """Build a row id scoped to its upstream split when loading all splits."""
+    source_name = spec.name
+    upstream_split = row.get('_upstream_split')
+    if upstream_split:
+        source_name = f'{source_name}:{upstream_split}'
+    return row_id(row, source_name, spec.id_column, index)
+
+
 def write_jsonl(path: str, rows: Iterable[dict[str, Any]]) -> None:
     """Write dictionaries as UTF-8 JSONL records.
 
@@ -668,6 +694,7 @@ def write_kuatia_component(
     *,
     max_docs: int | None,
     corpus_id_by_name: dict[str, str] | None = None,
+    local_split_by_corpus_id: dict[str, str] | None = None,
 ) -> ComponentStats:
     """Write the Kuatia component and its document-selection ledger.
 
@@ -679,6 +706,7 @@ def write_kuatia_component(
         selection_path: Destination selection ledger JSONL path.
         max_docs: Optional development cap on the number of documents written.
         corpus_id_by_name: Optional mapping from Kuatia corpus names to stable ids.
+        local_split_by_corpus_id: Optional project-owned split mapping by corpus id.
 
     Returns:
         Component statistics for the written Kuatia corpus.
@@ -701,21 +729,47 @@ def write_kuatia_component(
                 continue
 
             doc_tokens = token_count(tokenizer, text)
-            doc_id = row_id(row, spec.name, spec.id_column, index)
+            doc_id = source_row_id(row, spec, index)
             record = {'id': doc_id, 'source': spec.name, 'text': text}
             selection = {'id': doc_id, 'source': spec.name, 'tokens': doc_tokens}
             if row.get('url'):
                 selection['url'] = row['url']
             source_corpus = row.get('source_corpus') or row.get('corpus')
             corpus_id = row.get('corpus_id')
-            if corpus_id_by_name is not None and source_corpus:
-                corpus_id = corpus_id_by_name.get(source_corpus, corpus_id)
+            if source_corpus is None:
+                source_corpus = corpus_id
+            if corpus_id_by_name is not None:
+                if not source_corpus or source_corpus not in corpus_id_by_name:
+                    raise ValueError(
+                        f'Unknown Kuatia corpus {source_corpus!r} in '
+                        f'{spec.dataset}/{spec.config}; update the datasets mapping '
+                        'in data/kuatia_config.yaml.'
+                    )
+                corpus_id = corpus_id_by_name[source_corpus]
             corpus_id = corpus_id or source_corpus
             if source_corpus:
                 selection['corpus'] = source_corpus
                 selection['source_corpus'] = source_corpus
             if corpus_id:
                 selection['corpus_id'] = corpus_id
+            upstream_split = row.get('_upstream_split')
+            if upstream_split:
+                selection['upstream_split'] = upstream_split
+            if local_split_by_corpus_id is not None:
+                local_split = local_split_by_corpus_id.get(str(corpus_id or ''))
+                if local_split is None:
+                    raise ValueError(
+                        f'Kuatia corpus {source_corpus!r} has no local split '
+                        'assignment in data/kuatia_config.yaml.'
+                    )
+                selection['local_split'] = local_split
+            nature = str(row.get('nature') or '').strip().lower()
+            if nature not in {'natural', 'synthetic'}:
+                raise ValueError(
+                    f'Invalid Kuatia nature {row.get("nature")!r} for {doc_id}; '
+                    'expected "natural" or "synthetic".'
+                )
+            selection['nature'] = nature
 
             out.write(json.dumps(record, ensure_ascii=False) + '\n')
             sel.write(json.dumps(selection, ensure_ascii=False) + '\n')
@@ -788,7 +842,7 @@ def write_sample_component(
                 continue
 
             doc_tokens = token_count(tokenizer, text)
-            doc_id = row_id(row, spec.name, spec.id_column, index)
+            doc_id = source_row_id(row, spec, index)
             record = {'id': doc_id, 'source': spec.name, 'text': text}
             selection = {'id': doc_id, 'source': spec.name, 'tokens': doc_tokens}
             raw_metadata = row.get('metadata')
@@ -1199,6 +1253,35 @@ def source_lock_from_manifest_config(config: dict[str, Any]) -> dict[str, Any]:
     return locked_sources
 
 
+def resolve_manifest_config_source_revisions(
+    config: dict[str, Any],
+) -> dict[str, Any]:
+    """Pin any unresolved config-backed source to its requested Hub revision."""
+    resolved = json.loads(json.dumps(config))
+    api = HfApi()
+    for source_name, source in require_mapping(resolved, 'sources').items():
+        if source.get('commit_id'):
+            continue
+        try:
+            info = api.dataset_info(
+                source['dataset'], revision=source.get('requested_revision')
+            )
+            commit_id = getattr(info, 'sha', None)
+        except Exception as exc:
+            raise RuntimeError(
+                f'Cannot resolve revision for {source["dataset"]} '
+                f'({source.get("requested_revision") or "default"}): '
+                f'{type(exc).__name__}: {exc}'
+            ) from exc
+        if not commit_id:
+            raise RuntimeError(
+                f'Cannot resolve immutable revision for source {source_name}: '
+                f'{source["dataset"]}.'
+            )
+        source['commit_id'] = commit_id
+    return resolved
+
+
 def manifest_source_entry(
     source_name: str,
     source_config: dict[str, Any],
@@ -1219,6 +1302,7 @@ def manifest_source_entry(
         'name': source_config.get('name', source_name),
         'dataset': source_config['dataset'],
         'version': source_config.get('version'),
+        'split': source_config.get('split', 'train'),
         'loader': source_config.get('loader'),
         'requested_revision': source_config.get('requested_revision'),
         'commit_id': source_config.get('commit_id'),
@@ -1247,6 +1331,30 @@ def split_dataset_metadata(split_config: dict[str, Any]) -> dict[str, dict[str, 
     }
 
 
+def validate_kuatia_split_config(split_config: dict[str, Any]) -> None:
+    """Require every registered Kuatia corpus to have one local split policy."""
+    datasets = split_dataset_metadata(split_config)
+    split_names = ('train', 'test', 'validation', 'instruction', 'excluded')
+    assignments: dict[str, list[str]] = {}
+    for split_name in split_names:
+        for dataset_name in split_config.get(split_name, []):
+            assignments.setdefault(dataset_name, []).append(split_name)
+
+    unknown = set(assignments) - set(datasets)
+    unassigned = set(datasets) - set(assignments)
+    multiply_assigned = {
+        name: split_names_for_dataset
+        for name, split_names_for_dataset in assignments.items()
+        if len(split_names_for_dataset) > 1
+    }
+    if unknown or unassigned or multiply_assigned:
+        raise ValueError(
+            'Invalid local Kuatia split configuration: '
+            f'unknown={sorted(unknown)}, unassigned={sorted(unassigned)}, '
+            f'multiple={multiply_assigned}.'
+        )
+
+
 def kuatia_corpus_id_map(config: dict[str, Any]) -> dict[str, str]:
     """Return Kuatia corpus-name to corpus-id mappings from the split config.
 
@@ -1270,37 +1378,40 @@ def kuatia_corpus_id_map(config: dict[str, Any]) -> dict[str, str]:
     return mapping
 
 
+def kuatia_local_split_map(config: dict[str, Any]) -> dict[str, str]:
+    """Map Kuatia source names and ids to project-owned split assignments."""
+    split_config = load_config(config['split_config'])
+    metadata = split_dataset_metadata(split_config)
+    assignments = {}
+    for split_name in ('train', 'test', 'validation', 'instruction', 'excluded'):
+        for dataset_name in split_config.get(split_name, []):
+            corpus_id = metadata[dataset_name].get('corpus_id', dataset_name)
+            assignments[dataset_name] = split_name
+            assignments[corpus_id] = split_name
+    return assignments
+
+
 def kuatia_split_components(
     split_config: dict[str, Any],
     split_name: str,
-    *,
-    include_synthetic: bool,
 ) -> list[dict[str, Any]]:
     """Build Kuatia manifest components for one configured split.
 
     Args:
         split_config: Parsed Kuatia split configuration.
         split_name: Split name, usually train or validation.
-        include_synthetic: Whether synthetic corpora should be included.
-
     Returns:
         Manifest component entries with empty run accounting.
     """
     datasets = split_dataset_metadata(split_config)
-    synthetic_names = set(split_config.get('synthetic', []))
     components = []
     for dataset_name in split_config.get(split_name, []):
         metadata = datasets.get(dataset_name, {})
         corpus_id = metadata.get('corpus_id', dataset_name)
-        synthetic = dataset_name in synthetic_names or corpus_id in synthetic_names
-        if synthetic and not include_synthetic:
-            continue
-
         components.append(
             {
                 'name': dataset_name,
                 'corpus_id': corpus_id,
-                'synthetic': synthetic,
                 'documents': 0,
                 'tokens': 0,
             }
@@ -1347,6 +1458,7 @@ def build_config_manifests(
     """
     split_config_path = config.get('split_config', config_path)
     split_config = load_config(split_config_path)
+    validate_kuatia_split_config(split_config)
     sources = require_mapping(config, 'sources')
     corpora_config = require_mapping(config, 'corpora')
     manifests = {}
@@ -1367,7 +1479,6 @@ def build_config_manifests(
                 'corpora': kuatia_split_components(
                     split_config,
                     split_name,
-                    include_synthetic=include_synthetic,
                 ),
             }
             for split_name in ('train', 'validation')
@@ -1401,6 +1512,7 @@ def build_config_manifests(
             'created_at': datetime.now(UTC).isoformat(),
             'config_path': split_config_path,
             'selection_path': sources['kuatia']['selection_path'],
+            'include_synthetic': include_synthetic,
             'tokenizer': config['tokenizer'],
             'sources': manifest_sources,
             'sample_seed': int(config['seed']),
@@ -1475,23 +1587,27 @@ def load_selection_tokens(selection_path: str) -> tuple[dict[str, int], int, int
     return tokens_by_id, documents, tokens
 
 
-def load_selection_corpus_totals(selection_path: str) -> dict[str, tuple[int, int]]:
-    """Load document and token totals grouped by corpus id from a ledger.
+def load_selection_corpus_nature_totals(
+    selection_path: str,
+) -> dict[tuple[str, str], tuple[int, int]]:
+    """Load document and token totals grouped by corpus id and nature.
 
     Args:
         selection_path: Selection ledger JSONL path.
 
     Returns:
-        Mapping from corpus id to document and token totals.
+        Mapping from (corpus id, nature) to document and token totals.
     """
     totals = {}
     for row in stream_jsonl(selection_path):
         corpus_id = row.get('corpus_id')
-        if not corpus_id:
+        nature = row.get('nature')
+        if not corpus_id or nature not in {'natural', 'synthetic'}:
             continue
 
-        documents, tokens = totals.get(corpus_id, (0, 0))
-        totals[corpus_id] = (documents + 1, tokens + int(row['tokens']))
+        key = (corpus_id, nature)
+        documents, tokens = totals.get(key, (0, 0))
+        totals[key] = (documents + 1, tokens + int(row['tokens']))
 
     return totals
 
@@ -1528,6 +1644,7 @@ def write_kuatia_manifest_records(
     output_dir: str,
     source_config: dict[str, Any],
     allowed_corpus_ids: set[str],
+    include_synthetic: bool,
 ) -> tuple[int, int]:
     """Write Kuatia records whose corpus ids belong to a manifest split.
 
@@ -1536,6 +1653,7 @@ def write_kuatia_manifest_records(
         output_dir: Root directory containing train components.
         source_config: Kuatia source configuration.
         allowed_corpus_ids: Corpus ids included in the target split.
+        include_synthetic: Whether synthetic Kuatia rows are included.
 
     Returns:
         Pair of written document and token counts.
@@ -1548,6 +1666,8 @@ def write_kuatia_manifest_records(
     for record, selection in stream_component_records(component_path, selection_path):
         if selection.get('corpus_id') not in allowed_corpus_ids:
             continue
+        if not include_synthetic and selection.get('nature') == 'synthetic':
+            continue
         output_handle.write(json.dumps(record, ensure_ascii=False) + '\n')
         documents += 1
         tokens += int(selection['tokens'])
@@ -1555,17 +1675,21 @@ def write_kuatia_manifest_records(
     return documents, tokens
 
 
-def kuatia_cache_path(output_dir: str, allowed_corpus_ids: set[str]) -> str:
+def kuatia_cache_path(
+    output_dir: str, allowed_corpus_ids: set[str], include_synthetic: bool
+) -> str:
     """Build a cache path for a reusable Kuatia split component.
 
     Args:
         output_dir: Root directory for generated dataset artifacts.
         allowed_corpus_ids: Corpus ids included in the cached split component.
+        include_synthetic: Whether synthetic Kuatia rows are included.
 
     Returns:
         Cache JSONL path.
     """
     joined_ids = '\n'.join(sorted(allowed_corpus_ids))
+    joined_ids += f'\ninclude_synthetic={include_synthetic}'
     digest = hashlib.sha256(joined_ids.encode('utf-8')).hexdigest()[:16]
     return os.path.join(
         output_dir,
@@ -1581,7 +1705,8 @@ def write_kuatia_manifest_records_cached(
     output_dir: str,
     source_config: dict[str, Any],
     allowed_corpus_ids: set[str],
-    cache: dict[tuple[str, ...], dict[str, Any]],
+    include_synthetic: bool,
+    cache: dict[tuple[tuple[str, ...], bool], dict[str, Any]],
 ) -> tuple[int, int]:
     """Write Kuatia records using a reusable cached split component.
 
@@ -1590,14 +1715,17 @@ def write_kuatia_manifest_records_cached(
         output_dir: Root directory containing generated dataset artifacts.
         source_config: Kuatia source configuration.
         allowed_corpus_ids: Corpus ids included in the target split.
+        include_synthetic: Whether synthetic Kuatia rows are included.
         cache: Mutable cache metadata keyed by selected corpus ids.
 
     Returns:
         Pair of written document and token counts.
     """
-    key = tuple(sorted(allowed_corpus_ids))
+    key = (tuple(sorted(allowed_corpus_ids)), include_synthetic)
     if key not in cache:
-        cache_path = kuatia_cache_path(output_dir, allowed_corpus_ids)
+        cache_path = kuatia_cache_path(
+            output_dir, allowed_corpus_ids, include_synthetic
+        )
         print(
             f'[component] kuatia split cache: writing {cache_path}',
             flush=True,
@@ -1608,6 +1736,7 @@ def write_kuatia_manifest_records_cached(
                 output_dir=output_dir,
                 source_config=source_config,
                 allowed_corpus_ids=allowed_corpus_ids,
+                include_synthetic=include_synthetic,
             )
         cache[key] = {
             'path': cache_path,
@@ -1696,6 +1825,7 @@ def validate_manifest_source_config(
     checks = {
         'dataset': source_config.get('dataset'),
         'version': source_config.get('version'),
+        'split': source_config.get('split', 'train'),
         'loader': source_config.get('loader'),
         'commit_id': source_config.get('commit_id'),
     }
@@ -1746,12 +1876,14 @@ def source_spec_from_manifest_source(
         name=source_config.get('name', source_name),
         dataset=source_config['dataset'],
         config=optional_config(source_config.get('config') or source_config.get('version')),
-        split=source_config.get('split', 'train'),
+        split=optional_config(source_config.get('split', 'train')),
         text_column=source_config.get('text_column', 'text'),
         id_column=optional_config(source_config.get('id_column', 'id')),
         loader=source_config.get('loader', 'datasets'),
         revision=optional_config(
-            source_config.get('revision') or source_config.get('commit_id')
+            source_config.get('revision')
+            or source_config.get('commit_id')
+            or source_config.get('requested_revision')
         ),
     )
 
@@ -1969,6 +2101,66 @@ def manifest_selection_specs(
     return specs
 
 
+def measure_source_capacity(
+    spec: SourceSpec, tokenizer: PreTrainedTokenizerBase
+) -> dict[str, int]:
+    """Count usable documents, whitespace words, and tokenizer tokens in a source."""
+    documents = 0
+    words = 0
+    tokens = 0
+    for row in load_stream(spec, shuffle=False, seed=0, buffer_size=1):
+        text = clean_text(row.get(spec.text_column))
+        if not text:
+            continue
+        documents += 1
+        words += len(text.split())
+        tokens += token_count(tokenizer, text)
+
+    return {'documents': documents, 'words': words, 'tokens': tokens}
+
+
+def validate_source_capacity(
+    source_name: str, required_tokens: int, capacity: dict[str, int]
+) -> None:
+    """Fail before selection writing when usable source tokens are insufficient."""
+    if capacity['tokens'] < required_tokens:
+        raise RuntimeError(
+            f'{source_name} has insufficient usable data: '
+            f'{capacity["documents"]:,} documents / {capacity["words"]:,} words / '
+            f'{capacity["tokens"]:,} tokenizer tokens; '
+            f'{required_tokens:,} tokens are required across train and validation.'
+        )
+
+
+def preflight_manifest_source_capacities(
+    config: dict[str, Any],
+    specs_by_source: dict[str, list[dict[str, Any]]],
+    tokenizer: PreTrainedTokenizerBase,
+) -> None:
+    """Audit each augmentation source against its combined split quotas."""
+    sources = require_mapping(config, 'sources')
+    for source_name, selection_specs in sorted(specs_by_source.items()):
+        tokens_by_split: dict[str, int] = {}
+        for selection_spec in selection_specs:
+            split_name = selection_spec['split']
+            tokens_by_split[split_name] = max(
+                tokens_by_split.get(split_name, 0),
+                int(selection_spec['requested_tokens']),
+            )
+        required_tokens = sum(tokens_by_split.values())
+        source_spec = source_spec_from_manifest_source(
+            source_name, sources[source_name]
+        )
+        capacity = measure_source_capacity(source_spec, tokenizer)
+        print(
+            f'[capacity] {source_name}: {capacity["documents"]:,} docs / '
+            f'{capacity["words"]:,} words / {capacity["tokens"]:,} tokenizer tokens; '
+            f'{required_tokens:,} tokens required',
+            flush=True,
+        )
+        validate_source_capacity(source_name, required_tokens, capacity)
+
+
 def selection_entry_from_row(
     row: dict[str, Any],
     spec: SourceSpec,
@@ -1991,7 +2183,7 @@ def selection_entry_from_row(
         return None
 
     selection = {
-        'id': row_id(row, spec.name, spec.id_column, index),
+        'id': source_row_id(row, spec, index),
         'source': spec.name,
         'text': text,
         'tokens': token_count(tokenizer, text),
@@ -2238,6 +2430,7 @@ def write_manifest_selection_ledgers(
             kuatia_config['selection_path'],
             max_docs=None,
             corpus_id_by_name=kuatia_corpus_id_map(config),
+            local_split_by_corpus_id=kuatia_local_split_map(config),
         )
         print(
             f'[selection] {kuatia_config["selection_path"]}: '
@@ -2250,6 +2443,8 @@ def write_manifest_selection_ledgers(
     specs_by_source: dict[str, list[dict[str, Any]]] = {}
     for spec in specs_by_path.values():
         specs_by_source.setdefault(spec['source'], []).append(spec)
+
+    preflight_manifest_source_capacities(config, specs_by_source, tokenizer)
 
     shuffle_buffer_size = int(config.get('shuffle_buffer_size', 10000))
     for source_name, specs in sorted(specs_by_source.items()):
@@ -2283,7 +2478,7 @@ def refresh_manifest_kuatia_totals(manifests: dict[str, Any]) -> None:
             selection_totals_by_path[selection_path] = (documents, tokens)
         if selection_path not in corpus_totals_by_path:
             corpus_totals_by_path[selection_path] = (
-                load_selection_corpus_totals(selection_path)
+                load_selection_corpus_nature_totals(selection_path)
             )
 
         documents, tokens = selection_totals_by_path[selection_path]
@@ -2295,9 +2490,17 @@ def refresh_manifest_kuatia_totals(manifests: dict[str, Any]) -> None:
             split_tokens = 0
             for component in split['corpora']:
                 if 'corpus_id' in component:
-                    documents, tokens = corpus_totals_by_path[selection_path].get(
-                        component['corpus_id'], (0, 0)
-                    )
+                    nature_totals = corpus_totals_by_path[selection_path]
+                    documents = 0
+                    tokens = 0
+                    for nature in ('natural', 'synthetic'):
+                        if nature == 'synthetic' and not manifest['include_synthetic']:
+                            continue
+                        nature_documents, nature_tokens = nature_totals.get(
+                            (component['corpus_id'], nature), (0, 0)
+                        )
+                        documents += nature_documents
+                        tokens += nature_tokens
                     component['documents'] = documents
                     component['tokens'] = tokens
 
@@ -2352,12 +2555,20 @@ def refresh_manifest_selection_totals(manifests: dict[str, Any]) -> None:
                     selection_path = manifest['selection_path']
                     if selection_path not in corpus_totals_by_path:
                         corpus_totals_by_path[selection_path] = (
-                            load_selection_corpus_totals(selection_path)
+                            load_selection_corpus_nature_totals(selection_path)
                         )
 
-                    documents, tokens = corpus_totals_by_path[selection_path].get(
-                        component['corpus_id'], (0, 0)
-                    )
+                    nature_totals = corpus_totals_by_path[selection_path]
+                    documents = 0
+                    tokens = 0
+                    for nature in ('natural', 'synthetic'):
+                        if nature == 'synthetic' and not manifest['include_synthetic']:
+                            continue
+                        nature_documents, nature_tokens = nature_totals.get(
+                            (component['corpus_id'], nature), (0, 0)
+                        )
+                        documents += nature_documents
+                        tokens += nature_tokens
                     component['documents'] = documents
                     component['tokens'] = tokens
 
@@ -2600,7 +2811,7 @@ def write_manifest_source_component(
                     flush=True,
                 )
 
-            doc_id = row_id(row, spec.name, spec.id_column, index)
+            doc_id = source_row_id(row, spec, index)
             if doc_id not in selected_tokens:
                 continue
 
@@ -2696,7 +2907,7 @@ def write_manifest_split_file(
     manifest: dict[str, Any],
     split_name: str,
     output_path: str,
-    kuatia_cache: dict[tuple[str, ...], dict[str, Any]],
+    kuatia_cache: dict[tuple[tuple[str, ...], bool], dict[str, Any]],
 ) -> dict[str, Any]:
     """Write one manifest split to a JSONL file.
 
@@ -2712,6 +2923,7 @@ def write_manifest_split_file(
     """
     output_dir = config['output_dir']
     split = manifest['splits'][split_name]
+    include_synthetic = bool(manifest.get('include_synthetic', True))
     kuatia_source = require_mapping(config, 'sources')['kuatia']
     kuatia_corpus_ids = {
         corpus['corpus_id']
@@ -2729,6 +2941,7 @@ def write_manifest_split_file(
                 output_dir=output_dir,  # type: ignore
                 source_config=kuatia_source,
                 allowed_corpus_ids=kuatia_corpus_ids,
+                include_synthetic=include_synthetic,
                 cache=kuatia_cache,
             )
             documents += docs
@@ -2802,6 +3015,7 @@ def write_manifest_config_outputs(
         max_kuatia_docs=None,
         allow_incomplete_samples=False,
     )
+    resolved_config = resolve_manifest_config_source_revisions(resolved_config)
     corpora_config = require_mapping(resolved_config, 'corpora')
     output_root = resolved_config['output_dir']
     manifests = build_config_manifests(config_path, resolved_config)
@@ -2822,7 +3036,7 @@ def write_manifest_config_outputs(
     required_sources = required_manifest_source_selections(resolved_config, manifests)
     write_manifest_source_components(required_sources, tokenizer_instance)
 
-    kuatia_cache: dict[tuple[str, ...], dict[str, Any]] = {}
+    kuatia_cache: dict[tuple[tuple[str, ...], bool], dict[str, Any]] = {}
     for config_name, manifest in manifests.items():
         train_summary = write_manifest_split_file(
             config=resolved_config,
@@ -2864,9 +3078,10 @@ def preflight_manifest_config(config: dict[str, Any]) -> None:
         None.
     """
     print('sources:')
+    source_specs = source_specs_from_config(config)
+    preflight(list(source_specs.values()))
     for source_name, source in require_mapping(config, 'sources').items():
-        print(f'  {source_name}: {source["dataset"]}@{source["commit_id"]}')
-        print(f'    selection: {source["selection_path"]}')
+        print(f'  {source_name}: selection={source["selection_path"]}')
     print('corpora:')
     for corpus_name, corpus in require_mapping(config, 'corpora').items():
         include_synthetic = corpus.get('kuatia', {}).get('include_synthetic', True)
@@ -3174,7 +3389,7 @@ def reconstruct_stream_component(
                 continue
 
             expected = selections[selection_index]
-            doc_id = row_id(row, spec.name, spec.id_column, index)
+            doc_id = source_row_id(row, spec, index)
             if doc_id != expected['id']:
                 raise RuntimeError(
                     f'Cannot reconstruct {component_name}: source stream mismatch at '

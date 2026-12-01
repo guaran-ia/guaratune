@@ -8,6 +8,22 @@ The relevant sections are:
 - `corpora`: final CPT dataset configurations, including Kuatia synthetic-data 
 handling and optional augmentation ratios.
 
+The pipeline loads Kuatia's `compiled_full` subset and reads records across its
+upstream splits. Because some upstream split labels are incorrect,
+`data/kuatia_config.yaml` assigns each source to the project's train,
+validation, test, instruction, or excluded group. The
+Kuatia `nature` field controls whether synthetic rows are included in each CPT
+configuration. If `commit_id` is unset, preparation resolves the configured
+`requested_revision` and records the resulting immutable commit in the revision
+lock and manifests.
+
+English and Spanish augmentations use `guaran-ia/fineweb-edu-refined` and
+`guaran-ia/fineweb-edu-es-refined`. Before sampling FineWeb selections,
+preparation counts usable documents, whitespace-separated words, and tokens
+using the configured model tokenizer. It requires enough total tokens for the
+largest train selection plus the validation selection, and fails with the
+measured capacity and required quota when the source is too small.
+
 To add a new source, first add it under `sources`:
 
 ```yaml

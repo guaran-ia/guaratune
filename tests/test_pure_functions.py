@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from src import analyze_eval_results, eval_benchmark, eval_config, eval_profile, generate_eval_configs, generate_train_configs
+from src import analyze_eval_results, eval_benchmark, eval_config, eval_profile, generate_eval_configs, generate_train_configs, prepare_data
 from src.train_config import parse_env_assignment
 
 
@@ -15,6 +15,306 @@ def test_train_run_name() -> None:
     assert generate_train_configs.run_name("gemma4_4b", "lora", "C1_kuatia", 64) == "gemma4_4b_lora_r64_C1_kuatia"
     with pytest.raises(ValueError, match="LoRA"):
         generate_train_configs.run_name("gemma4_4b", "lora", "C1_kuatia", None)
+
+
+def test_kuatia_config_uses_compiled_full_and_all_upstream_splits() -> None:
+    config = prepare_data.load_config("configs/data/gemma4_cpt.yaml")
+    spec = prepare_data.source_specs_from_config(config)["kuatia"]
+
+    assert spec.dataset == "guaran-ia/kuatia"
+    assert spec.config == "compiled_full"
+    assert spec.split == "all"
+    assert spec.revision == "main"
+    prepare_data.validate_kuatia_split_config(
+        prepare_data.load_config("data/kuatia_config.yaml")
+    )
+
+
+@pytest.mark.parametrize(
+    ("config_path", "english_dataset", "spanish_dataset"),
+    [
+        (
+            "configs/data/gemma3_cpt.yaml",
+            "guaran-ia/fineweb-edu-refined",
+            "guaran-ia/fineweb-edu-es-refined",
+        ),
+        (
+            "configs/data/gemma4_cpt.yaml",
+            "guaran-ia/fineweb-edu-refined",
+            "guaran-ia/fineweb-edu-es-refined",
+        ),
+    ],
+)
+def test_cpt_configs_use_refined_fineweb_sources(
+    config_path: str, english_dataset: str, spanish_dataset: str
+) -> None:
+    sources = prepare_data.source_specs_from_config(
+        prepare_data.load_config(config_path)
+    )
+    assert sources["fineweb_edu_en"].dataset == english_dataset
+    assert sources["fineweb_edu_es"].dataset == spanish_dataset
+    assert sources["fineweb_edu_en"].revision == "main"
+    assert sources["fineweb_edu_es"].revision == "main"
+    assert sources["fineweb_edu_en"].text_column == "text_refined"
+    assert sources["fineweb_edu_es"].text_column == "text_refined"
+
+
+def test_measure_source_capacity_counts_docs_words_and_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeTokenizer:
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[str]:
+            return text.split()
+
+    rows = [{"text": "one two three"}, {"text": "four five"}, {"text": "  "}]
+    monkeypatch.setattr(prepare_data, "load_stream", lambda *args, **kwargs: rows)
+    spec = prepare_data.SourceSpec(
+        name="fineweb_edu_en",
+        dataset="guaran-ia/fineweb-edu-refined",
+        config=None,
+        split="train",
+        text_column="text",
+        id_column="id",
+        loader="datasets",
+        revision="main",
+    )
+
+    capacity = prepare_data.measure_source_capacity(spec, FakeTokenizer())
+
+    assert capacity == {"documents": 2, "words": 5, "tokens": 5}
+
+
+def test_source_capacity_rejects_shortfall() -> None:
+    capacity = {"documents": 50_000, "words": 5_000_000, "tokens": 9_000_000}
+    prepare_data.validate_source_capacity("fineweb_edu_en", 8_000_000, capacity)
+    with pytest.raises(RuntimeError, match="10,000,000 tokens are required"):
+        prepare_data.validate_source_capacity("fineweb_edu_en", 10_000_000, capacity)
+
+
+def test_source_capacity_preflight_sums_train_and_validation_quotas(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    measured = []
+
+    def fake_measure(spec: prepare_data.SourceSpec, tokenizer: object) -> dict[str, int]:
+        measured.append(spec.name)
+        return {"documents": 50_000, "words": 4_000_000, "tokens": 120}
+
+    monkeypatch.setattr(prepare_data, "measure_source_capacity", fake_measure)
+    config = {
+        "sources": {
+            "fineweb_edu_en": {
+                "dataset": "guaran-ia/fineweb-edu-refined",
+                "split": "train",
+                "requested_revision": "main",
+                "loader": "datasets",
+            }
+        }
+    }
+    specs = {
+        "fineweb_edu_en": [
+            {"split": "train", "requested_tokens": 100},
+            {"split": "validation", "requested_tokens": 20},
+        ]
+    }
+
+    prepare_data.preflight_manifest_source_capacities(config, specs, object())
+
+    assert measured == ["fineweb_edu_en"]
+
+    monkeypatch.setattr(
+        prepare_data,
+        "measure_source_capacity",
+        lambda *args, **kwargs: {
+            "documents": 50_000,
+            "words": 4_000_000,
+            "tokens": 119,
+        },
+    )
+    with pytest.raises(RuntimeError, match="120 tokens are required"):
+        prepare_data.preflight_manifest_source_capacities(config, specs, object())
+
+
+def test_manifest_config_resolves_unpinned_source_revision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected_sha = "a" * 40
+
+    class FakeHfApi:
+        def dataset_info(self, dataset: str, revision: str | None = None) -> SimpleNamespace:
+            assert dataset == "guaran-ia/kuatia"
+            assert revision == "main"
+            return SimpleNamespace(sha=expected_sha)
+
+    monkeypatch.setattr(prepare_data, "HfApi", FakeHfApi)
+    config = {
+        "sources": {
+            "kuatia": {
+                "dataset": "guaran-ia/kuatia",
+                "requested_revision": "main",
+                "commit_id": None,
+            }
+        }
+    }
+
+    resolved = prepare_data.resolve_manifest_config_source_revisions(config)
+
+    assert resolved["sources"]["kuatia"]["commit_id"] == expected_sha
+    assert config["sources"]["kuatia"]["commit_id"] is None
+    assert prepare_data.source_lock_from_manifest_config(resolved)["kuatia"][
+        "resolved_revision"
+    ] == expected_sha
+
+
+def test_load_stream_flattens_all_upstream_splits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = []
+    datasets = {
+        "validation": [{"id": "v1"}],
+        "train": [{"id": "t1"}],
+        "test": [{"id": "x1"}],
+        "instruct": [{"id": "i1"}],
+    }
+
+    def fake_load_dataset(dataset: str, **kwargs: object) -> dict[str, list[dict[str, str]]]:
+        calls.append((dataset, kwargs))
+        return datasets
+
+    monkeypatch.setattr(prepare_data, "load_dataset", fake_load_dataset)
+    spec = prepare_data.SourceSpec(
+        name="kuatia",
+        dataset="guaran-ia/kuatia",
+        config="compiled_full",
+        split="all",
+        text_column="text",
+        id_column="id",
+        loader="datasets",
+        revision="deadbeef",
+    )
+
+    rows = list(prepare_data.load_stream(spec, shuffle=False, seed=0, buffer_size=1))
+
+    assert calls == [("guaran-ia/kuatia", {
+        "streaming": True,
+        "name": "compiled_full",
+        "revision": "deadbeef",
+    })]
+    assert [(row["id"], row["_upstream_split"]) for row in rows] == [
+        ("i1", "instruct"),
+        ("x1", "test"),
+        ("t1", "train"),
+        ("v1", "validation"),
+    ]
+
+
+def test_kuatia_component_records_nature_source_and_upstream_split(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FakeTokenizer:
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[str]:
+            return text.split()
+
+    rows = [
+        {
+            "id": "same-id",
+            "text": "natural words",
+            "corpus": "Ancora",
+            "nature": "natural",
+            "_upstream_split": "train",
+        },
+        {
+            "id": "same-id",
+            "text": "synthetic words",
+            "corpus": "Ancora",
+            "nature": "synthetic",
+            "_upstream_split": "validation",
+        },
+    ]
+    monkeypatch.setattr(prepare_data, "load_stream", lambda *args, **kwargs: rows)
+    spec = prepare_data.SourceSpec(
+        name="kuatia",
+        dataset="guaran-ia/kuatia",
+        config="compiled_full",
+        split="all",
+        text_column="text",
+        id_column="id",
+        loader="datasets",
+        revision="deadbeef",
+    )
+    component = tmp_path / "kuatia.jsonl"
+    selection = tmp_path / "kuatia.selection.jsonl"
+
+    stats = prepare_data.write_kuatia_component(
+        "kuatia",
+        spec,
+        FakeTokenizer(),
+        str(component),
+        str(selection),
+        max_docs=None,
+        corpus_id_by_name={"Ancora": "ancora", "ancora": "ancora"},
+        local_split_by_corpus_id={"ancora": "train"},
+    )
+
+    entries = [json.loads(line) for line in selection.read_text().splitlines()]
+    assert stats.documents == 2
+    assert [entry["nature"] for entry in entries] == ["natural", "synthetic"]
+    assert [entry["corpus_id"] for entry in entries] == ["ancora", "ancora"]
+    assert [entry["local_split"] for entry in entries] == ["train", "train"]
+    assert [entry["upstream_split"] for entry in entries] == [
+        "train",
+        "validation",
+    ]
+    assert [entry["id"] for entry in entries] == [
+        "kuatia:train:same-id",
+        "kuatia:validation:same-id",
+    ]
+
+
+def test_kuatia_manifest_record_filter_uses_local_corpus_and_nature(
+    tmp_path: Path,
+) -> None:
+    selection_dir = tmp_path / "selections"
+    selection_dir.mkdir()
+    selection_path = selection_dir / "kuatia.selection.jsonl"
+    component_path = tmp_path / "train" / "components" / "kuatia.jsonl"
+    component_path.parent.mkdir(parents=True)
+    records = [
+        ({"id": "a-natural", "text": "natural"}, "train_a", "natural"),
+        ({"id": "a-synthetic", "text": "synthetic"}, "train_a", "synthetic"),
+        ({"id": "b-natural", "text": "validation"}, "validation_b", "natural"),
+    ]
+    component_path.write_text(
+        "".join(json.dumps(record) + "\n" for record, _, _ in records)
+    )
+    selection_path.write_text(
+        "".join(
+            json.dumps(
+                {
+                    "id": record["id"],
+                    "corpus_id": corpus_id,
+                    "nature": nature,
+                    "tokens": 1,
+                }
+            )
+            + "\n"
+            for record, corpus_id, nature in records
+        )
+    )
+
+    from io import StringIO
+
+    output = StringIO()
+    documents, tokens = prepare_data.write_kuatia_manifest_records(
+        output,
+        output_dir=str(tmp_path),
+        source_config={"selection_path": str(selection_path)},
+        allowed_corpus_ids={"train_a"},
+        include_synthetic=False,
+    )
+
+    assert (documents, tokens) == (1, 1)
+    assert json.loads(output.getvalue()) == {"id": "a-natural", "text": "natural"}
 
 
 def test_eval_variant_name() -> None:
