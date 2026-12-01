@@ -265,6 +265,7 @@ JSONL file.
 | --- | --- | --- | --- |
 | `--output-dir` | `None` | No | Override the output directory defined in the data config. |
 | `--overwrite` | `False` | No | Replace existing generated data artifacts. |
+| `--env-file` | `.env` | No | Load Hugging Face credentials for gated datasets; existing process variables take precedence. |
 | `--preflight-only` | `False` | No | Print source and corpus metadata and exit without writing artifacts. |
 
 #### Add new datasets

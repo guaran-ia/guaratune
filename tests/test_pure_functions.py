@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -218,6 +219,11 @@ def test_load_stream_explains_gated_dataset_authentication(
         )
 
     monkeypatch.setattr(prepare_data, "load_dataset", fake_load_dataset)
+    monkeypatch.setattr(
+        prepare_data,
+        "huggingface_auth_status",
+        lambda: "the process token belongs to Hugging Face user 'authorized-user'",
+    )
     spec = prepare_data.SourceSpec(
         name="kuatia",
         dataset="guaran-ia/kuatia",
@@ -229,8 +235,23 @@ def test_load_stream_explains_gated_dataset_authentication(
         revision="deadbeef",
     )
 
-    with pytest.raises(RuntimeError, match="Accept its access conditions"):
+    with pytest.raises(RuntimeError, match="same Hugging Face account") as error:
         prepare_data.load_stream(spec, shuffle=False, seed=0, buffer_size=1)
+    assert "authorized-user" in str(error.value)
+    assert "gated dataset on the Hub" in str(error.value)
+
+
+def test_prepare_data_loads_hf_token_from_env_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token_file = tmp_path / ".env"
+    token_file.write_text("HF_TOKEN=hf-test-token\n", encoding="utf-8")
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.delenv("HF_ACCESS_TOKEN", raising=False)
+
+    prepare_data.load_huggingface_environment(str(token_file))
+
+    assert os.environ["HF_TOKEN"] == "hf-test-token"
 
 
 def test_kuatia_component_records_nature_source_and_upstream_split(

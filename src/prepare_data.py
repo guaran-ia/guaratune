@@ -21,6 +21,11 @@ import yaml
 from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
+from src.train_config import (
+    DEFAULT_SECRET_ENV_FILE,
+    load_env_file,
+    normalize_hf_token_env,
+)
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -53,6 +58,38 @@ def HfApi(*args: Any, **kwargs: Any) -> Any:
     from huggingface_hub import HfApi as HubApi
 
     return HubApi(*args, **kwargs)
+
+
+def huggingface_auth_status() -> str:
+    """Describe the active Hub credential without exposing its secret."""
+    try:
+        from huggingface_hub import get_token
+
+        token = get_token()
+        if not token:
+            return 'no Hugging Face token is available to this process'
+        try:
+            identity = HfApi(token=token).whoami()
+        except Exception as exc:
+            return f'a token is present, but identity lookup failed ({type(exc).__name__})'
+        username = identity.get('name') if isinstance(identity, dict) else None
+        if username:
+            return f'the process token belongs to Hugging Face user {username!r}'
+        return 'a token is present, but Hugging Face did not return an account name'
+    except Exception as exc:
+        return f'could not inspect the Hugging Face token ({type(exc).__name__})'
+
+
+def load_huggingface_environment(env_file: str) -> None:
+    """Load HF credentials from an env file without overriding process values."""
+    environment = os.environ.copy()
+    if os.path.isfile(env_file):
+        load_env_file(env_file, environment)
+    normalize_hf_token_env(environment)
+    for key in ('HF_TOKEN', 'HF_ACCESS_TOKEN'):
+        value = environment.get(key)
+        if value and not os.environ.get(key):
+            os.environ[key] = value
 
 
 class AutoTokenizer:
@@ -535,10 +572,13 @@ def load_stream(
     except Exception as exc:
         if 'gated dataset' in str(exc).lower() or 'gated' in str(exc).lower():
             raise RuntimeError(
-                f'Cannot access gated dataset {spec.dataset}. Accept its access '
-                'conditions on the Hugging Face dataset page, then authenticate '
-                'this environment with `hf auth login` or the HF_TOKEN environment '
-                'variable.'
+                f'Cannot access gated dataset {spec.dataset}. A browser grant only '
+                'works when this process sends a token for the same Hugging Face '
+                f'account. Authentication check: {huggingface_auth_status()}. '
+                'Run `hf auth whoami` in this environment and, if needed, '
+                'authenticate with `hf auth login` or set HF_TOKEN to a read token '
+                'for the account granted access. Underlying Hub error: '
+                f'{type(exc).__name__}: {exc}'
             ) from exc
         raise
     if shuffle and hasattr(dataset, 'shuffle'):
@@ -3709,6 +3749,12 @@ def reconstruct_from_auxiliary(
     help='Dataset preparation config file.',
 )
 @click.option(
+    '--env-file',
+    type=click.Path(dir_okay=False),
+    default=DEFAULT_SECRET_ENV_FILE,
+    help='Local env file for Hugging Face credentials; process env values take precedence.',
+)
+@click.option(
     '--output-dir',
     type=click.Path(file_okay=False, dir_okay=True),
     default=None,
@@ -3739,6 +3785,7 @@ def reconstruct_from_auxiliary(
 )
 def main(
     config_path: str,
+    env_file: str,
     output_dir: str | None,
     overwrite: bool,
     allow_incomplete_samples: bool,
@@ -3750,6 +3797,7 @@ def main(
 
     Args:
         config_path: Dataset preparation config file.
+        env_file: Local secret env file containing Hugging Face credentials.
         output_dir: Optional output directory override.
         overwrite: Whether to replace existing generated files.
         allow_incomplete_samples: Whether undersized FineWeb samples are allowed.
@@ -3760,6 +3808,7 @@ def main(
     Returns:
         None.
     """
+    load_huggingface_environment(env_file)
     loaded_config = load_config(config_path)
 
     resolved_config = resolve_config(

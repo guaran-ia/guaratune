@@ -24,6 +24,11 @@ using the configured model tokenizer. It requires enough total tokens for the
 largest train selection plus the validation selection, and fails with the
 measured capacity and required quota when the source is too small.
 
+Preparation loads Hugging Face credentials from `.env` by default. Use
+`--env-file PATH` to select another file. Values already exported in the process
+environment take precedence over file values. For gated Kuatia access, the
+credential must belong to the Hugging Face account that was granted access.
+
 To add a new source, first add it under `sources`:
 
 ```yaml
