@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import json
 import os
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from src import analyze_eval_results, eval_benchmark, eval_config, eval_profile, generate_eval_configs, generate_train_configs, prepare_data
+from src import analyze_eval_results, eval_benchmark, eval_config, eval_profile, generate_eval_configs, generate_train_configs, llamafactory_train, prepare_data
 from src.train_config import parse_env_assignment
 
 
@@ -16,6 +17,22 @@ def test_train_run_name() -> None:
     assert generate_train_configs.run_name("gemma4_4b", "lora", "C1_kuatia", 64) == "gemma4_4b_lora_r64_C1_kuatia"
     with pytest.raises(ValueError, match="LoRA"):
         generate_train_configs.run_name("gemma4_4b", "lora", "C1_kuatia", None)
+
+
+def test_checkpoint_wrapper_resolves_layer_from_transformers5_partial() -> None:
+    class Layer:
+        pass
+
+    layer = Layer()
+
+    def forward(module: Layer, hidden_states: str) -> str:
+        return hidden_states
+
+    wrapped_forward = partial(forward, layer)
+
+    assert llamafactory_train.resolve_checkpoint_module(
+        wrapped_forward, Layer
+    ) is layer
 
 
 def test_kuatia_config_uses_compiled_full_and_all_upstream_splits() -> None:

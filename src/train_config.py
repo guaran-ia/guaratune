@@ -402,7 +402,17 @@ def main(
             raise click.ClickException(str(exc)) from exc
 
         print(f'[run] {config_path}', flush=True)
-        result = subprocess.run(['llamafactory-cli', 'train', config_path], env=env, check=False)
+        result = subprocess.run(
+            [
+                sys.executable,
+                '-m',
+                'src.llamafactory_train',
+                'train',
+                config_path,
+            ],
+            env=env,
+            check=False,
+        )
         if result.returncode != 0:
             raise SystemExit(result.returncode)
 
