@@ -60,9 +60,33 @@ def patch_gradient_checkpointing() -> None:
     checkpointing.get_custom_gradient_checkpointing_func = compatible_factory
 
 
+def patch_gemma4_attention_config() -> None:
+    """Propagate LlamaFactory's selected attention backend to Gemma 4 subconfigs."""
+    from llamafactory.model.model_utils import attention
+
+    configure_attn_implementation = attention.configure_attn_implementation
+
+    def configure_with_gemma4_subconfigs(config: Any, model_args: Any) -> None:
+        configure_attn_implementation(config, model_args)
+        if getattr(config, 'model_type', None) != 'gemma4':
+            return
+
+        implementation = getattr(config, '_attn_implementation', None)
+        for name in ('text_config', 'audio_config', 'vision_config'):
+            subconfig = getattr(config, name, None)
+            if subconfig is not None and implementation is not None:
+                subconfig._attn_implementation = implementation
+
+    attention.configure_attn_implementation = configure_with_gemma4_subconfigs
+    patcher = sys.modules.get('llamafactory.model.patcher')
+    if patcher is not None:
+        patcher.configure_attn_implementation = configure_with_gemma4_subconfigs
+
+
 def main() -> None:
     """Install the compatibility patch and forward arguments to LlamaFactory."""
     patch_gradient_checkpointing()
+    patch_gemma4_attention_config()
     from llamafactory.cli import main as llamafactory_main
 
     sys.argv[0] = 'llamafactory-cli'
