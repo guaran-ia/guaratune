@@ -105,6 +105,18 @@ def process_include_docs(dataset: datasets.Dataset) -> datasets.Dataset:
     return dataset.map(process_doc)
 
 
+def process_spanish_include_docs(dataset: datasets.Dataset) -> datasets.Dataset:
+    """Keep Paraguay-only Spanish INCLUDE rows and normalize their fields."""
+    paraguay_docs = dataset.filter(lambda doc: doc.get('country') == 'Paraguay')
+    if len(paraguay_docs) == 0:
+        raise ValueError(
+            'Spanish INCLUDE 2.0 evaluation found no documents with country '
+            "equal to 'Paraguay'."
+        )
+
+    return process_include_docs(paraguay_docs)
+
+
 def doc_to_include_text(doc: dict[str, Any]) -> str:
     """Format one INCLUDE-2.0 item and its answer-format instructions."""
     labels = INCLUDE_ANSWER_LETTERS

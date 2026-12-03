@@ -435,6 +435,10 @@ assesses, and the metric used in the evaluation.
 | COPA | [EN](https://huggingface.co/datasets/aps/super_glue/viewer/copa/validation), [ES](https://huggingface.co/datasets/BSC-LT/COPA-es) | Causal reasoning | Multiple-choice QA | Accuracy |
 | TruthfulQA-MC1 | [EN](https://huggingface.co/datasets/HiTZ/truthfulqa-multi/viewer/en/validation), [ES](https://huggingface.co/datasets/HiTZ/truthfulqa-multi/viewer/es/validation) | Truthfulness and factuality | Multiple-choice QA | Accuracy |
 
+For the Spanish INCLUDE 2.0 evaluation, only test documents whose `country` field
+is exactly `Paraguay` are scored. The Guarani INCLUDE 2.0 evaluation continues to
+use all documents in its test split.
+
 >[!Note]
 >Guarani Global MMLU Lite, MGSM, and WNLI use local files under `data/evaluation`
 >when available. If those files are absent, evaluation loads the matching

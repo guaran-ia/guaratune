@@ -1462,8 +1462,13 @@ def test_include_2_0_tasks_use_paper_protocol_and_zero_shot() -> None:
             self.rows = rows
 
         def map(self, function: object) -> "FakeDataset":
-            self.rows = [function(row) for row in self.rows]
-            return self
+            return FakeDataset([function(row) for row in self.rows])
+
+        def filter(self, function: object) -> "FakeDataset":
+            return FakeDataset([row for row in self.rows if function(row)])
+
+        def __len__(self) -> int:
+            return len(self.rows)
 
     source_row = {
         "country": "Paraguay",
@@ -1477,6 +1482,18 @@ def test_include_2_0_tasks_use_paper_protocol_and_zero_shot() -> None:
     include_prompt = utils.doc_to_include_text(processed.rows[0])
     assert "Question from Paraguay" in include_prompt
     assert "<answer>A/B/C/D</answer>" in include_prompt
+
+    other_country_row = {**source_row, "country": "Argentina"}
+    whitespace_country_row = {**source_row, "country": " Paraguay "}
+    spanish_processed = utils.process_spanish_include_docs(
+        FakeDataset([source_row, other_country_row, whitespace_country_row])
+    )
+    assert [row["country"] for row in spanish_processed.rows] == ["Paraguay"]
+    assert len(utils.process_include_docs(
+        FakeDataset([source_row, other_country_row])
+    ).rows) == 2
+    with pytest.raises(ValueError, match="no documents.*Paraguay"):
+        utils.process_spanish_include_docs(FakeDataset([other_country_row]))
 
     legacy_row = {
         "country": "Paraguay",
@@ -1516,6 +1533,12 @@ def test_include_2_0_tasks_use_paper_protocol_and_zero_shot() -> None:
             "em_hard",
             "em_soft",
         ]
+        expected_processor = (
+            "utils.process_spanish_include_docs"
+            if task_name == "spanish_include_2_0"
+            else "utils.process_include_docs"
+        )
+        assert task["process_docs"] == expected_processor
 
     for model in ("gemma3-4", "gemma4-2", "gemma4-4", "gemma4-12"):
         matrix = generate_eval_configs.load_yaml(

@@ -4,7 +4,7 @@ dataset_name: spanish
 test_split: test
 num_fewshot: 0
 output_type: generate_until
-process_docs: !function utils.process_include_docs
+process_docs: !function utils.process_spanish_include_docs
 process_results: !function utils.process_include_results
 doc_to_text: !function utils.doc_to_include_text
 doc_to_target: "{{answer_letter}}"
