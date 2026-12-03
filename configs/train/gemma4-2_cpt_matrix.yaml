@@ -23,7 +23,7 @@ defaults:
     preprocessing_num_workers: 16
     dataloader_num_workers: 4
     packing: true
-    flash_attn: sdpa
+    flash_attn: eager
     disable_gradient_checkpointing: false
     plot_loss: true
     overwrite_output_dir: false
@@ -60,7 +60,7 @@ defaults:
 
   lora:
     finetuning_type: lora
-    lora_target: all
+    lora_target: q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj
     lora_dropout: 0.05
     lora_alpha_multiplier: 2
     gradient_accumulation_steps: 8
