@@ -504,9 +504,18 @@ def test_eval_config_uses_hugging_face_fallback_for_missing_guarani_data(
             self.config[key] = value
 
     task = FakeTask()
+    load_specs: list[str | dict[str, object]] = []
 
     class FakeTaskManager:
-        def load(self, name: str) -> dict[str, dict[str, FakeTask]]:
+        def load(self, spec: str | dict[str, object]) -> dict[str, dict[str, FakeTask]]:
+            load_specs.append(spec)
+            if isinstance(spec, dict):
+                task.config.update({key: value for key, value in spec.items() if key != "task"})
+                task.DATASET_PATH = spec["dataset_path"]
+                task.DATASET_NAME = spec["dataset_name"]
+                name = str(spec["task"])
+            else:
+                name = spec
             return {"tasks": {name: task}}
 
     resolved = eval_config.resolve_task_specs_for_evaluation(
@@ -518,6 +527,14 @@ def test_eval_config_uses_hugging_face_fallback_for_missing_guarani_data(
     assert task.config["dataset_kwargs"] == {}
     assert task.DATASET_PATH == dataset_id
     assert task.DATASET_NAME is None
+    assert load_specs == [
+        {
+            "task": task_name,
+            "dataset_path": dataset_id,
+            "dataset_name": None,
+            "dataset_kwargs": {},
+        }
+    ]
 
 
 def test_parse_env_assignment() -> None:

@@ -566,17 +566,21 @@ def resolve_task_specs_for_evaluation(
             task_name = str(spec['task'])
             overrides = spec
 
-        task = task_manager.load(task_name)['tasks'][task_name]
         missing = missing_local_json_files(task_name, include_path)
         remote_dataset = HUGGING_FACE_EVALUATION_FALLBACKS.get(task_name)
         if missing and remote_dataset:
-            task.set_config('dataset_path', remote_dataset)
-            task.set_config('dataset_name', None)
-            task.set_config('dataset_kwargs', {})
-            # ConfigurableTask snapshots these values on construction and uses
-            # the attributes when it eventually calls datasets.load_dataset.
-            task.DATASET_PATH = remote_dataset
-            task.DATASET_NAME = None
+            # Apply the fallback before ConfigurableTask construction: its
+            # constructor immediately loads the dataset from its config.
+            task_spec = {
+                'task': task_name,
+                'dataset_path': remote_dataset,
+                'dataset_name': None,
+                'dataset_kwargs': {},
+            }
+        else:
+            task_spec = task_name
+
+        task = task_manager.load(task_spec)['tasks'][task_name]
         if 'num_fewshot' in overrides:
             task.set_config('num_fewshot', overrides['num_fewshot'])
         if 'test_split' in overrides:
