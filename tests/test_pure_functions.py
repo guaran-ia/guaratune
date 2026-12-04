@@ -749,8 +749,146 @@ def test_write_results_merges_partial_runs_and_replaces_rerun_task(tmp_path: Pat
     }
     assert persisted["configs"].keys() == {"arc_easy", "copa"}
     assert persisted["n-samples"]["copa"]["effective"] == 50
-    assert persisted["guarania_evaluation"]["task_runs"]["arc_easy"]["completed_at"] >= first_timestamp
+    assert (
+        persisted["guarania_evaluation"]["task_runs"]["arc_easy"]["completed_at"]
+        >= first_timestamp
+    )
     assert samples == {"copa": [{"sample": 2}]}
+
+
+def test_evaluation_resumes_after_failed_task_in_configured_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_names = [
+        "guarani_global_mmlu_lite",
+        "english_global_mmlu_lite",
+        "spanish_global_mmlu_lite",
+    ]
+    config = {
+        "model": "hf",
+        "model_args": {"pretrained": "model/path"},
+        "tasks": task_names,
+        "output_path": str(tmp_path / "results"),
+        "seed": 7,
+    }
+    monkeypatch.setattr(eval_config, "TaskManager", lambda **kwargs: object())
+    monkeypatch.setattr(eval_config, "available_tasks", lambda _: (task_names, []))
+    monkeypatch.setattr(
+        eval_config,
+        "resolve_task_specs_for_evaluation",
+        lambda names, *_args, **_kwargs: names,
+    )
+    model_instances = []
+    monkeypatch.setattr(
+        eval_config,
+        "create_lm_instance",
+        lambda _: model_instances.append(object()) or model_instances[-1],
+    )
+    calls = []
+    fail_english = True
+
+    def fake_evaluate(*, model, tasks, **kwargs):
+        nonlocal fail_english
+        task_name = tasks[0]
+        calls.append((task_name, model))
+        if task_name == "english_global_mmlu_lite" and fail_english:
+            fail_english = False
+            raise RuntimeError("temporary failure")
+        return {"results": {task_name: {"acc,none": 0.5}}, "groups": {}}
+
+    monkeypatch.setattr(
+        eval_config, "lm_eval", SimpleNamespace(simple_evaluate=fake_evaluate)
+    )
+
+    with pytest.raises(RuntimeError, match="temporary failure"):
+        eval_config.do_run_evaluation(config)
+
+    result_path = Path(config["output_path"]) / "results.json"
+    interrupted = json.loads(result_path.read_text(encoding="utf-8"))
+    states = interrupted["guarania_evaluation"]["task_runs"]
+    assert states[task_names[0]]["status"] == "complete"
+    assert states[task_names[1]]["status"] == "failed"
+    assert states[task_names[2]]["status"] == "pending"
+    assert [name for name, _ in calls] == task_names[:2]
+
+    eval_config.do_run_evaluation(config, resume=True)
+    completed = json.loads(result_path.read_text(encoding="utf-8"))
+    assert [name for name, _ in calls] == [
+        task_names[0], task_names[1], *task_names[1:]
+    ]
+    assert [name for name, _ in calls[2:]] == task_names[1:]
+    assert len(model_instances) == 2  # one model construction per invocation
+    assert calls[0][1] is calls[1][1]
+    assert calls[2][1] is calls[3][1]
+    assert completed["guarania_evaluation"]["status"] == "complete"
+    assert all(
+        completed["guarania_evaluation"]["task_runs"][name]["status"] == "complete"
+        for name in task_names
+    )
+    assert list(completed["results"]) == task_names
+
+
+def test_evaluation_defaults_to_fresh_run_and_resume_is_opt_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_names = ["guarani_global_mmlu_lite"]
+    config = {
+        "model": "hf",
+        "model_args": {"pretrained": "model/path"},
+        "tasks": task_names,
+        "output_path": str(tmp_path / "results"),
+        "seed": 7,
+    }
+    monkeypatch.setattr(eval_config, "TaskManager", lambda **kwargs: object())
+    monkeypatch.setattr(eval_config, "available_tasks", lambda _: (task_names, []))
+    monkeypatch.setattr(
+        eval_config, "resolve_task_specs_for_evaluation", lambda names, *_a, **_k: names
+    )
+    monkeypatch.setattr(eval_config, "create_lm_instance", lambda _: object())
+    calls = []
+    monkeypatch.setattr(
+        eval_config,
+        "lm_eval",
+        SimpleNamespace(
+            simple_evaluate=lambda *, tasks, **_kwargs: (
+                calls.append(tasks[0])
+                or {"results": {tasks[0]: {"acc,none": 0.6}}, "groups": {}}
+            )
+        ),
+    )
+
+    eval_config.do_run_evaluation(config)
+    eval_config.do_run_evaluation(config, resume=True)
+    eval_config.do_run_evaluation(config)
+    assert calls == [task_names[0], task_names[0]]
+
+
+def test_changed_evaluation_config_discards_stale_result_payload(tmp_path: Path) -> None:
+    output_path = tmp_path / "results"
+    tasks = ["arc_easy"]
+    original_config = {
+        "output_path": str(output_path),
+        "model": "hf",
+        "model_args": {"pretrained": "model/path"},
+        "tasks": tasks,
+        "limit": 10,
+    }
+    eval_config.write_results(
+        str(output_path),
+        {"results": {"arc_easy": {"acc,none": 0.4}}, "groups": {}},
+        executed_tasks=tasks,
+        skipped_tasks=[],
+        expected_tasks=tasks,
+        config_fingerprint=eval_config.evaluation_config_fingerprint(original_config),
+    )
+    changed_config = {**original_config, "limit": 20}
+
+    assert eval_config.prepare_resume_state(changed_config, tasks) == set()
+    persisted = json.loads((output_path / "results.json").read_text(encoding="utf-8"))
+    assert "results" not in persisted
+    assert persisted["guarania_evaluation"]["config_fingerprint"] == (
+        eval_config.evaluation_config_fingerprint(changed_config)
+    )
 
 
 def test_skipped_task_preserves_prior_success_and_updates_attempt_status(tmp_path: Path) -> None:

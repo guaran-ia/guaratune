@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from functools import wraps
 import click
 import importlib
@@ -362,6 +363,8 @@ def _merge_task_artifacts(
     executed_tasks: list[str],
     skipped_tasks: list[dict[str, Any]],
     completed_at: str,
+    expected_tasks: list[str] | None = None,
+    config_fingerprint: str | None = None,
 ) -> dict[str, Any]:
     """Merge the latest evaluation into an existing result file by task."""
     previous_groups = previous.get('group_subtasks', {})
@@ -409,7 +412,11 @@ def _merge_task_artifacts(
     old_evaluation = previous.get('guarania_evaluation', {})
     if not isinstance(old_evaluation, dict):
         old_evaluation = {}
-    task_runs = dict(old_evaluation.get('task_runs', {}))
+    if config_fingerprint and old_evaluation.get('config_fingerprint') != config_fingerprint:
+        task_runs = {}
+    else:
+        prior_task_runs = old_evaluation.get('task_runs', {})
+        task_runs = dict(prior_task_runs) if isinstance(prior_task_runs, dict) else {}
     skipped_by_name = {
         str(item.get('task')): item
         for item in skipped_tasks
@@ -428,7 +435,10 @@ def _merge_task_artifacts(
             'last_attempt_at': completed_at,
         }
     for task_name, skipped in skipped_by_name.items():
-        prior = dict(task_runs.get(task_name, {}))
+        prior_state = task_runs.get(task_name, {})
+        prior = dict(prior_state) if isinstance(prior_state, dict) else {}
+        if prior.get('status') == 'complete' and expected_tasks is not None:
+            continue
         prior.update(
             {
                 'status': 'skipped',
@@ -437,12 +447,44 @@ def _merge_task_artifacts(
             }
         )
         task_runs[task_name] = prior
+    ordered_expected_tasks = list(expected_tasks or old_evaluation.get('expected_tasks', []))
+    if ordered_expected_tasks:
+        complete_tasks = [
+            task_name
+            for task_name in ordered_expected_tasks
+            if isinstance(task_runs.get(task_name), dict)
+            and task_runs[task_name].get('status') == 'complete'
+        ]
+        current_skips = [
+            skipped_by_name[task_name]
+            for task_name in ordered_expected_tasks
+            if task_name in skipped_by_name
+            and isinstance(task_runs.get(task_name), dict)
+            and task_runs[task_name].get('status') == 'skipped'
+        ]
+        evaluation_status = (
+            'complete'
+            if len(complete_tasks) == len(ordered_expected_tasks)
+            else 'incomplete'
+        )
+    else:
+        complete_tasks = executed_tasks
+        current_skips = skipped_tasks
+        evaluation_status = 'incomplete' if skipped_tasks or not executed_tasks else 'complete'
     merged['guarania_evaluation'] = {
-        'status': 'incomplete' if skipped_tasks or not executed_tasks else 'complete',
-        'executed_tasks': executed_tasks,
-        'skipped_tasks': skipped_tasks,
+        'status': evaluation_status,
+        'executed_tasks': complete_tasks,
+        'skipped_tasks': current_skips,
         'task_runs': task_runs,
     }
+    if config_fingerprint:
+        merged['guarania_evaluation'].update(
+            {
+                'resume_version': 1,
+                'config_fingerprint': config_fingerprint,
+                'expected_tasks': ordered_expected_tasks,
+            }
+        )
     merged['date'] = completed_at
     return merged
 
@@ -453,6 +495,8 @@ def write_results(
     *,
     executed_tasks: list[str],
     skipped_tasks: list[dict[str, Any]],
+    expected_tasks: list[str] | None = None,
+    config_fingerprint: str | None = None,
 ) -> None:
     """Write lm-eval results under the configured output directory.
 
@@ -478,6 +522,8 @@ def write_results(
         executed_tasks=executed_tasks,
         skipped_tasks=skipped_tasks,
         completed_at=completed_at,
+        expected_tasks=expected_tasks,
+        config_fingerprint=config_fingerprint,
     )
     _atomic_write_json(summary_path, summary)
 
@@ -499,6 +545,229 @@ def write_results(
     merged_samples.update(current_samples)
     if merged_samples or os.path.isfile(samples_path):
         _atomic_write_json(samples_path, merged_samples)
+
+
+def evaluation_config_fingerprint(config: dict[str, Any]) -> str:
+    """Hash the normalized evaluation config to prevent resuming stale results."""
+    serialized = json.dumps(
+        config, sort_keys=True, ensure_ascii=False, default=str, separators=(',', ':')
+    )
+    return hashlib.sha256(serialized.encode('utf-8')).hexdigest()
+
+
+def _read_results_summary(output_path: str) -> dict[str, Any]:
+    summary_path = os.path.join(output_path, 'results.json')
+    if not os.path.isfile(summary_path):
+        return {}
+    summary = _read_json_file(summary_path)
+    return summary if isinstance(summary, dict) else {}
+
+
+def _clear_result_artifacts(output_path: str) -> None:
+    """Remove prior result payloads before a forced or incompatible rerun."""
+    summary = _read_results_summary(output_path)
+    for field in (*TASK_RESULT_FIELDS, 'config', 'date', 'samples'):
+        summary.pop(field, None)
+    summary_path = os.path.join(output_path, 'results.json')
+    if summary:
+        _atomic_write_json(summary_path, summary)
+    elif os.path.isfile(summary_path):
+        os.unlink(summary_path)
+    samples_path = os.path.join(output_path, 'samples.json')
+    if os.path.isfile(samples_path):
+        os.unlink(samples_path)
+
+
+def _has_task_result(summary: dict[str, Any], task_name: str) -> bool:
+    """Check that a completed marker still has its persisted task result."""
+    for field in ('results', 'groups'):
+        values = summary.get(field, {})
+        if isinstance(values, dict) and task_name in values:
+            return True
+    group_subtasks = summary.get('group_subtasks', {})
+    return isinstance(group_subtasks, dict) and any(
+        isinstance(subtasks, list) and task_name in map(str, subtasks)
+        for subtasks in group_subtasks.values()
+    )
+
+
+def _write_resume_state(
+    output_path: str,
+    expected_tasks: list[str],
+    config_fingerprint: str,
+    *,
+    reset: bool = False,
+    updates: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Atomically persist task-level resume metadata in the results summary."""
+    os.makedirs(output_path, exist_ok=True)
+    summary = _read_results_summary(output_path)
+    previous = summary.get('guarania_evaluation', {})
+    if not isinstance(previous, dict):
+        previous = {}
+
+    same_run = (
+        not reset
+        and previous.get('resume_version') == 1
+        and previous.get('config_fingerprint') == config_fingerprint
+        and previous.get('expected_tasks') == expected_tasks
+    )
+    prior_runs = previous.get('task_runs', {})
+    task_runs = dict(prior_runs) if same_run and isinstance(prior_runs, dict) else {}
+    if not same_run:
+        task_runs = {
+            task_name: {'status': 'pending'} for task_name in expected_tasks
+        }
+
+    timestamp = datetime.now(timezone.utc).isoformat()
+    for task_name, update in (updates or {}).items():
+        if task_name not in expected_tasks:
+            continue
+        prior_state = task_runs.get(task_name, {})
+        prior = dict(prior_state) if isinstance(prior_state, dict) else {}
+        new_status = update.get('status')
+        if prior.get('status') == 'complete' and new_status in ('running', 'skipped'):
+            continue
+        if new_status == 'failed':
+            prior.pop('completed_at', None)
+        prior.update(update)
+        prior['last_attempt_at'] = timestamp
+        if new_status == 'complete':
+            prior['completed_at'] = timestamp
+        task_runs[task_name] = prior
+
+    # A completion marker is valid only while the corresponding result remains.
+    for task_name in expected_tasks:
+        state = task_runs.get(task_name, {})
+        if (
+            isinstance(state, dict)
+            and state.get('status') == 'complete'
+            and not _has_task_result(summary, task_name)
+        ):
+            task_runs[task_name] = {'status': 'pending'}
+
+    complete_tasks = [
+        task_name
+        for task_name in expected_tasks
+        if isinstance(task_runs.get(task_name), dict)
+        and task_runs[task_name].get('status') == 'complete'
+    ]
+    skipped_tasks = [
+        {
+            'task': task_name,
+            'reason': task_runs[task_name].get('skip_reason', 'unavailable'),
+            **(
+                {'paths': task_runs[task_name]['paths']}
+                if 'paths' in task_runs[task_name]
+                else {}
+            ),
+        }
+        for task_name in expected_tasks
+        if isinstance(task_runs.get(task_name), dict)
+        and task_runs[task_name].get('status') == 'skipped'
+    ]
+    status = (
+        'complete'
+        if expected_tasks and len(complete_tasks) == len(expected_tasks)
+        else 'incomplete'
+    )
+    summary['guarania_evaluation'] = {
+        'status': status,
+        'executed_tasks': complete_tasks,
+        'skipped_tasks': skipped_tasks,
+        'task_runs': task_runs,
+        'resume_version': 1,
+        'config_fingerprint': config_fingerprint,
+        'expected_tasks': expected_tasks,
+    }
+    summary_path = os.path.join(output_path, 'results.json')
+    _atomic_write_json(summary_path, summary)
+    return task_runs
+
+
+def _legacy_completed_tasks(
+    summary: dict[str, Any], config: dict[str, Any], expected_tasks: list[str]
+) -> list[str]:
+    """Recognize complete legacy suite outputs that predate resume fingerprints."""
+    evaluation = summary.get('guarania_evaluation', {})
+    model_config = summary.get('config', {})
+    if not isinstance(evaluation, dict) or not isinstance(model_config, dict):
+        return []
+    if evaluation.get('resume_version') is not None:
+        return []
+    if evaluation.get('status') != 'complete':
+        return []
+    if evaluation.get('executed_tasks') != expected_tasks or evaluation.get('skipped_tasks'):
+        return []
+    if model_config.get('model_args') != config.get('model_args', {}):
+        return []
+    if config.get('seed') is not None and model_config.get('random_seed') != config.get('seed'):
+        return []
+    if not all(_has_task_result(summary, task_name) for task_name in expected_tasks):
+        return []
+    return list(expected_tasks)
+
+
+def prepare_resume_state(
+    config: dict[str, Any], expected_tasks: list[str], *, resume: bool = False
+) -> set[str]:
+    """Load or initialize checkpoints and return tasks safe to skip."""
+    output_path = str(config['output_path'])
+    fingerprint = evaluation_config_fingerprint(config)
+    summary = _read_results_summary(output_path)
+    evaluation = summary.get('guarania_evaluation', {})
+    if not isinstance(evaluation, dict):
+        evaluation = {}
+
+    if resume:
+        if (
+            evaluation.get('resume_version') == 1
+            and evaluation.get('config_fingerprint') == fingerprint
+            and evaluation.get('expected_tasks') == expected_tasks
+        ):
+            task_runs = evaluation.get('task_runs', {})
+            completed = {
+                task_name
+                for task_name in expected_tasks
+                if isinstance(task_runs, dict)
+                and isinstance(task_runs.get(task_name), dict)
+                and task_runs[task_name].get('status') == 'complete'
+                and _has_task_result(summary, task_name)
+            }
+            _write_resume_state(
+                output_path,
+                expected_tasks,
+                fingerprint,
+                updates={
+                    task_name: {'status': 'pending'}
+                    for task_name in expected_tasks
+                    if task_name not in completed
+                    and isinstance(task_runs, dict)
+                    and isinstance(task_runs.get(task_name), dict)
+                    and task_runs[task_name].get('status') == 'complete'
+                },
+            )
+            return completed
+
+        legacy_completed = _legacy_completed_tasks(summary, config, expected_tasks)
+        if legacy_completed:
+            _write_resume_state(
+                output_path,
+                expected_tasks,
+                fingerprint,
+                reset=True,
+                updates={task_name: {'status': 'complete'} for task_name in legacy_completed},
+            )
+            return set(legacy_completed)
+
+    _clear_result_artifacts(output_path)
+    _write_resume_state(
+        output_path,
+        expected_tasks,
+        fingerprint,
+        reset=True,
+    )
+    return set()
 
 
 def task_specs_for_evaluation(
@@ -796,7 +1065,21 @@ def _restrict_task_metrics(task: Any, selected_metrics: list[str]) -> None:
 
 
 
-def do_run_evaluation(config: dict[str, Any]) -> None:
+def create_lm_instance(config: dict[str, Any]) -> Any:
+    """Construct one lm-eval model instance for reuse across suite tasks."""
+    registry = importlib.import_module('lm_eval.api.registry')
+    model_class = registry.get_model(config['model'])
+    return model_class.create_from_arg_obj(
+        config.get('model_args') or {},
+        {
+            'batch_size': config.get('batch_size'),
+            'max_batch_size': config.get('max_batch_size'),
+            'device': config.get('device'),
+        },
+    )
+
+
+def do_run_evaluation(config: dict[str, Any], *, resume: bool = False) -> None:
     """Run one lm-evaluation-harness config through the Python API.
 
     Args:
@@ -807,65 +1090,100 @@ def do_run_evaluation(config: dict[str, Any]) -> None:
     """
     task_manager = TaskManager(include_path=config.get('include_path'))
     seed = config.get('seed')
+    configured_tasks = [str(task) for task in config.get('tasks', [])]
+    fingerprint = evaluation_config_fingerprint(config)
+    output_path = str(config['output_path'])
+    completed_tasks = prepare_resume_state(config, configured_tasks, resume=resume)
     tasks, skipped_tasks = available_tasks(config)
-    task_specs = resolve_task_specs_for_evaluation(
-        tasks, config.get('task_overrides'), task_manager,
-        include_path=config.get('include_path'),
+    skip_updates = {
+        str(item['task']): {
+            'status': 'skipped',
+            'skip_reason': item.get('reason'),
+            'paths': item.get('paths', []),
+        }
+        for item in skipped_tasks
+    }
+    _write_resume_state(
+        output_path, configured_tasks, fingerprint, updates=skip_updates
     )
-    if not tasks:
+
+    model_instance = None
+    task_overrides = config.get('task_overrides') or {}
+    for task_name in tasks:
+        if task_name in completed_tasks:
+            print(f'[resume] {task_name}: already complete', flush=True)
+            continue
+        _write_resume_state(
+            output_path, configured_tasks, fingerprint,
+            updates={task_name: {'status': 'running'}},
+        )
+        try:
+            task_spec = resolve_task_specs_for_evaluation(
+                [task_name],
+                {task_name: task_overrides[task_name]}
+                if task_name in task_overrides else None,
+                task_manager,
+                include_path=config.get('include_path'),
+            )[0]
+            if model_instance is None:
+                model_instance = create_lm_instance(config)
+            results = lm_eval.simple_evaluate(
+                model=model_instance,
+                model_args=config.get('model_args'),
+                tasks=[task_spec],
+                num_fewshot=None,
+                batch_size=config.get('batch_size'),
+                max_batch_size=config.get('max_batch_size'),
+                device=config.get('device'),
+                cache_requests=bool(config.get('cache_requests', False)),
+                rewrite_requests_cache=bool(config.get('rewrite_requests_cache', False)),
+                delete_requests_cache=bool(config.get('delete_requests_cache', False)),
+                limit=config.get('limit'),
+                bootstrap_iters=int(config.get('bootstrap_iters', 100000)),
+                check_integrity=bool(config.get('check_integrity', False)),
+                write_out=bool(config.get('write_out', False)),
+                log_samples=bool(config.get('log_samples', False)),
+                system_instruction=config.get('system_instruction'),
+                apply_chat_template=config.get('apply_chat_template', False),
+                fewshot_as_multiturn=bool(config.get('fewshot_as_multiturn', True)),
+                gen_kwargs=config.get('gen_kwargs'),
+                task_manager=task_manager,
+                predict_only=bool(config.get('predict_only', False)),
+                random_seed=seed,
+                numpy_random_seed=seed,
+                torch_random_seed=seed,
+                fewshot_random_seed=seed,
+                confirm_run_unsafe_code=bool(config.get('confirm_run_unsafe_code', False)),
+                metadata=config.get('metadata'),
+            )
+            if results is not None:
+                write_results(
+                    output_path,
+                    results,
+                    executed_tasks=[task_name],
+                    skipped_tasks=skipped_tasks,
+                    expected_tasks=configured_tasks,
+                    config_fingerprint=fingerprint,
+                )
+                completed_tasks.add(task_name)
+        except Exception as exc:
+            _write_resume_state(
+                output_path, configured_tasks, fingerprint,
+                updates={task_name: {
+                    'status': 'failed', 'last_error': str(exc)[:1000],
+                }},
+            )
+            raise
+
+    # Re-evaluate skip states so a suite becomes complete only if every task ran.
+    _write_resume_state(
+        output_path, configured_tasks, fingerprint, updates=skip_updates
+    )
+    if not configured_tasks:
         print('[skip] no evaluation tasks configured', flush=True)
-        write_results(
-            str(config['output_path']),
-            {
-                'results': {},
-                'groups': {},
-                'metadata': config.get('metadata', {}),
-            },
-            executed_tasks=[],
-            skipped_tasks=skipped_tasks,
-        )
-        return
-
-    results = lm_eval.simple_evaluate(
-        model=config['model'],
-        model_args=config.get('model_args'),
-        tasks=task_specs,
-        num_fewshot=None,
-        batch_size=config.get('batch_size'),
-        max_batch_size=config.get('max_batch_size'),
-        device=config.get('device'),
-        cache_requests=bool(config.get('cache_requests', False)),
-        rewrite_requests_cache=bool(config.get('rewrite_requests_cache', False)),
-        delete_requests_cache=bool(config.get('delete_requests_cache', False)),
-        limit=config.get('limit'),
-        bootstrap_iters=int(config.get('bootstrap_iters', 100000)),
-        check_integrity=bool(config.get('check_integrity', False)),
-        write_out=bool(config.get('write_out', False)),
-        log_samples=bool(config.get('log_samples', False)),
-        system_instruction=config.get('system_instruction'),
-        apply_chat_template=config.get('apply_chat_template', False),
-        fewshot_as_multiturn=bool(config.get('fewshot_as_multiturn', True)),
-        gen_kwargs=config.get('gen_kwargs'),
-        task_manager=task_manager,
-        predict_only=bool(config.get('predict_only', False)),
-        random_seed=seed,
-        numpy_random_seed=seed,
-        torch_random_seed=seed,
-        fewshot_random_seed=seed,
-        confirm_run_unsafe_code=bool(config.get('confirm_run_unsafe_code', False)),
-        metadata=config.get('metadata'),
-    )
-
-    if results is not None:
-        write_results(
-            str(config['output_path']),
-            results,
-            executed_tasks=tasks,
-            skipped_tasks=skipped_tasks,
-        )
 
 
-def run_evaluation(config_path: str) -> None:
+def run_evaluation(config_path: str, *, resume: bool = False) -> None:
     """Run one lm-evaluation-harness config through the Python API.
 
     Args:
@@ -875,7 +1193,7 @@ def run_evaluation(config_path: str) -> None:
     require_evaluation_inputs(config_path)
     config = load_yaml(config_path)
     prepare_environment(config)
-    do_run_evaluation(config)
+    do_run_evaluation(config, resume=resume)
 
 
 @click.command(
@@ -883,7 +1201,8 @@ def run_evaluation(config_path: str) -> None:
     help='Run one generated lm-evaluation-harness config.',
 )
 @click.argument('config_path', type=click.Path(exists=True, dir_okay=False))
-def main(config_path: str) -> None:
+@click.option('--resume', is_flag=True, default=False, help='Resume completed tasks from prior runs.')
+def main(config_path: str, resume: bool) -> None:
     """Run one evaluation config through lm-evaluation-harness.
 
     Args:
@@ -897,7 +1216,7 @@ def main(config_path: str) -> None:
         require_evaluation_inputs(config_path)
         config = load_yaml(config_path)
         prepare_environment(config)
-        do_run_evaluation(config)
+        do_run_evaluation(config, resume=resume)
     except Exception as exc:
         raise click.ClickException(str(exc)) from exc
 

@@ -468,6 +468,11 @@ This writes config files under:
 > - Guarani, English, and Spanish benchmark tasks are grouped in the evaluation matrix suites.
 
 Evaluation results, samples, and request caches are stored under `outputs/evaluation/`. 
+Profile runs checkpoint each benchmark task in its `results.json`, but every
+execution starts fresh by default. Add `--resume` after a failure to skip completed
+tasks and continue with remaining available tasks in generated config order. Task
+order, including language order within a suite, follows the evaluation matrix.
+Tasks skipped because their data is unavailable remain retryable on a later run.
 
 ##### CLI reference
 
@@ -489,6 +494,7 @@ python -m src.eval_config configs/evaluation/generated/smoke/<model_key>/<model_
 | Argument | Default | Mandatory | Description |
 | --- | --- | --- | --- |
 | `config_path` | --- | Yes | Generated lm-evaluation-harness config YAML file to run. |
+| `--resume` | Not enabled | No | Reuse completed tasks from a matching prior run. Without this flag, start fresh. |
 
 > [!Important]
 > Alternatively, a full profile can be executed:
@@ -518,6 +524,7 @@ python -m src.eval_profile experiments --model <model_key> --exclude '<model_key
 | `profile` | `experiments` | No | Generated evaluation profile to run. |
 | `--model` | `None` | No | Model key to run inside the generated profile, for example `gemma4_12b`. |
 | `--exclude` | `None` | No | Config filename, stem, path, or glob pattern to skip. Repeat for multiple exclusions. |
+| `--resume` | Not enabled | No | Resume completed tasks from matching results. Without this flag, start fresh. |
 
 > [!Important]
 > To evaluate a model against a specific benchmark, execute:
