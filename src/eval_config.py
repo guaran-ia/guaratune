@@ -825,6 +825,29 @@ def task_specs_for_evaluation(
     return specs
 
 
+def _load_task_with_overrides(
+    task_manager: Any, task_name: str, overrides: dict[str, Any] | None = None
+) -> Any:
+    """Load a registered task YAML and merge runtime overrides into it.
+
+    ``TaskManager.load({"task": name, ...})`` interprets the mapping as a
+    standalone inline task, so it does not inherit the registered YAML fields.
+    Building from the registered entry preserves its prompt and processors.
+    """
+    if not overrides:
+        return task_manager.load(task_name)['tasks'][task_name]
+
+    entry = task_manager.task_index.get(task_name)
+    if entry is None:
+        raise KeyError(f'lm-eval task is not registered: {task_name}')
+    task = task_manager._factory.build(
+        entry,
+        overrides={'task': task_name, **overrides},
+        registry=task_manager.task_index,
+    )
+    return task_manager.load(task)['tasks'][task_name]
+
+
 def resolve_task_specs_for_evaluation(
     tasks: list[str], task_overrides: Any, task_manager: Any,
     include_path: Any = None,
@@ -865,7 +888,15 @@ def resolve_task_specs_for_evaluation(
         else:
             task_spec = task_name
 
-        task = task_manager.load(task_spec)['tasks'][task_name]
+        if isinstance(task_spec, dict):
+            fallback_overrides = {
+                key: value for key, value in task_spec.items() if key != 'task'
+            }
+            task = _load_task_with_overrides(
+                task_manager, task_name, fallback_overrides
+            )
+        else:
+            task = task_manager.load(task_spec)['tasks'][task_name]
         if 'num_fewshot' in overrides:
             task.set_config('num_fewshot', overrides['num_fewshot'])
         if 'test_split' in overrides:

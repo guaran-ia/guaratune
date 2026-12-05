@@ -501,7 +501,10 @@ def test_eval_config_uses_hugging_face_fallback_for_missing_guarani_data(
 
     class FakeTask:
         def __init__(self) -> None:
-            self.config = {}
+            self.config = {
+                "doc_to_text": "{{question}}",
+                "process_docs": "existing processor",
+            }
             self.fewshot_cfg = SimpleNamespace(split=None)
 
         def set_config(self, key: str, value: object) -> None:
@@ -510,17 +513,30 @@ def test_eval_config_uses_hugging_face_fallback_for_missing_guarani_data(
     task = FakeTask()
     load_specs: list[str | dict[str, object]] = []
 
+    class FakeFactory:
+        def build(
+            self,
+            entry: dict[str, object],
+            *,
+            overrides: dict[str, object],
+            registry: dict[str, object],
+        ) -> FakeTask:
+            load_specs.append(overrides)
+            task.config.update(
+                {key: value for key, value in overrides.items() if key != "task"}
+            )
+            task.DATASET_PATH = str(overrides["dataset_path"])
+            task.DATASET_NAME = overrides["dataset_name"]
+            return task
+
     class FakeTaskManager:
-        def load(self, spec: str | dict[str, object]) -> dict[str, dict[str, FakeTask]]:
-            load_specs.append(spec)
-            if isinstance(spec, dict):
-                task.config.update({key: value for key, value in spec.items() if key != "task"})
-                task.DATASET_PATH = spec["dataset_path"]
-                task.DATASET_NAME = spec["dataset_name"]
-                name = str(spec["task"])
-            else:
-                name = spec
-            return {"tasks": {name: task}}
+        task_index = {task_name: {"task": task_name}}
+        _factory = FakeFactory()
+
+        def load(self, spec: str | FakeTask) -> dict[str, dict[str, FakeTask]]:
+            if isinstance(spec, FakeTask):
+                return {"tasks": {task_name: spec}}
+            return {"tasks": {spec: task}}
 
     resolved = eval_config.resolve_task_specs_for_evaluation(
         [task_name], None, FakeTaskManager(), include_path=include_path
@@ -530,6 +546,8 @@ def test_eval_config_uses_hugging_face_fallback_for_missing_guarani_data(
     assert task.config["dataset_name"] is None
     assert task.config["dataset_kwargs"] == {}
     assert task.config["test_split"] == test_split
+    assert task.config["doc_to_text"] == "{{question}}"
+    assert task.config["process_docs"] == "existing processor"
     assert task.DATASET_PATH == dataset_id
     assert task.DATASET_NAME is None
     assert load_specs == [
