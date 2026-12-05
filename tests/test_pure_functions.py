@@ -1719,6 +1719,32 @@ def test_include_2_0_tasks_use_paper_protocol_and_zero_shot() -> None:
     assert utils.process_include_results(
         {"answer_letter": "C"}, ["The answer is C."]
     ) == {"em_hard": 0.0, "em_soft": 1.0}
+
+
+def test_local_copa_es_task_avoids_upstream_transformers_metrics_import() -> None:
+    from evaluation.lm_eval_tasks import utils
+
+    config = eval_config.load_lm_eval_task_yaml(
+        "evaluation/lm_eval_tasks/copa_es.yaml"
+    )
+    assert config["dataset_path"] == "BSC-LT/COPA-es"
+    assert config["validation_split"] == "validation"
+    assert config["test_split"] == "test"
+    assert config["process_docs"] == "utils.process_docs_copa_es"
+    assert config["doc_to_choice"] == "{{[choice1, choice2]}}"
+    assert config["doc_to_target"] == "{{choice1 if label == 0 else choice2}}"
+
+    class FakeDataset:
+        def __init__(self, rows: list[dict[str, object]]) -> None:
+            self.rows = rows
+
+        def map(self, function: object) -> "FakeDataset":
+            return FakeDataset([function(row) for row in self.rows])
+
+    processed = utils.process_docs_copa_es(
+        FakeDataset([{"choice1": "El Retrete", "choice2": "El agua"}])
+    )
+    assert processed.rows == [{"choice1": "el Retrete", "choice2": "el agua"}]
     assert utils.process_include_results(
         {"answer_letter": "D"}, ["I cannot determine the answer."]
     ) == {"em_hard": 0.0, "em_soft": 0.0}

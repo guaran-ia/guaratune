@@ -362,6 +362,21 @@ def process_spanish_gpqa_docs(dataset: datasets.Dataset) -> datasets.Dataset:
     return process_spanish_gpqa_main_docs(dataset.filter(is_diamond_doc))
 
 
+def process_docs_copa_es(dataset: datasets.Dataset) -> datasets.Dataset:
+    """Match the Spanish COPA task's answer-choice casing without upstream utils."""
+    def lowercase_first_letter(text: str) -> str:
+        return text[:1].lower() + text[1:] if text else text
+
+    def process_doc(doc: dict[str, Any]) -> dict[str, Any]:
+        return {
+            **doc,
+            'choice1': lowercase_first_letter(doc['choice1']),
+            'choice2': lowercase_first_letter(doc['choice2']),
+        }
+
+    return dataset.map(process_doc)
+
+
 def process_global_mmlu_docs(dataset: datasets.Dataset) -> datasets.Dataset:
     """Convert Guarani Global-MMLU-Lite JSONL rows to lm-eval MCQA rows.
 
