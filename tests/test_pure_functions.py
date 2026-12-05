@@ -451,22 +451,25 @@ def test_eval_config_skips_missing_local_json_task(tmp_path: Path, monkeypatch: 
 
 
 @pytest.mark.parametrize(
-    ("task_name", "dataset_id", "data_files"),
+    ("task_name", "dataset_id", "data_files", "test_split"),
     [
         (
             "guarani_mgsm_direct",
             "guaran-ia/gn-mgsm",
             {"train": "mgsm-train.jsonl", "test": "mgsm-test.jsonl"},
+            "test",
         ),
         (
             "guarani_global_mmlu_lite",
             "guaran-ia/gn-global-mmlu-lite",
             {"dev": "mmlu-dev.jsonl", "test": "mmlu-test.jsonl"},
+            "test",
         ),
         (
             "guarani_wnli",
             "guaran-ia/gn-wnli",
             {"train": "wnli-train.jsonl", "dev": "wnli-dev.jsonl"},
+            "dev",
         ),
     ],
 )
@@ -476,6 +479,7 @@ def test_eval_config_uses_hugging_face_fallback_for_missing_guarani_data(
     task_name: str,
     dataset_id: str,
     data_files: dict[str, str],
+    test_split: str,
 ) -> None:
     include_path = tmp_path / "tasks"
     include_path.mkdir()
@@ -525,6 +529,7 @@ def test_eval_config_uses_hugging_face_fallback_for_missing_guarani_data(
     assert task.config["dataset_path"] == dataset_id
     assert task.config["dataset_name"] is None
     assert task.config["dataset_kwargs"] == {}
+    assert task.config["test_split"] == test_split
     assert task.DATASET_PATH == dataset_id
     assert task.DATASET_NAME is None
     assert load_specs == [
@@ -533,6 +538,7 @@ def test_eval_config_uses_hugging_face_fallback_for_missing_guarani_data(
             "dataset_path": dataset_id,
             "dataset_name": None,
             "dataset_kwargs": {},
+            "test_split": test_split,
         }
     ]
 

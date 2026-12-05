@@ -25,6 +25,11 @@ HUGGING_FACE_EVALUATION_FALLBACKS = {
     'guarani_global_mmlu_lite': 'guaran-ia/gn-global-mmlu-lite',
     'guarani_wnli': 'guaran-ia/gn-wnli',
 }
+HUGGING_FACE_EVALUATION_FALLBACK_TEST_SPLITS = {
+    'guarani_mgsm_direct': 'test',
+    'guarani_global_mmlu_lite': 'test',
+    'guarani_wnli': 'dev',
+}
 
 
 if importlib.util.find_spec('lm_eval') is not None:
@@ -840,11 +845,22 @@ def resolve_task_specs_for_evaluation(
         if missing and remote_dataset:
             # Apply the fallback before ConfigurableTask construction: its
             # constructor immediately loads the dataset from its config.
+            task_yaml_path = os.path.join(str(include_path), f'{task_name}.yaml')
+            task_yaml = (
+                load_lm_eval_task_yaml(task_yaml_path)
+                if os.path.isfile(task_yaml_path)
+                else {}
+            )
             task_spec = {
                 'task': task_name,
                 'dataset_path': remote_dataset,
                 'dataset_name': None,
                 'dataset_kwargs': {},
+                # ConfigurableTask validates its test docs during construction,
+                # so keep the evaluation split explicit in this override.
+                'test_split': overrides.get('test_split')
+                or task_yaml.get('test_split')
+                or HUGGING_FACE_EVALUATION_FALLBACK_TEST_SPLITS.get(task_name),
             }
         else:
             task_spec = task_name
