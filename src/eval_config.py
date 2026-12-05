@@ -848,6 +848,39 @@ def _load_task_with_overrides(
     return task_manager.load(task)['tasks'][task_name]
 
 
+def _filter_spanish_include_task(task: Any) -> int:
+    """Apply the Paraguay-only Spanish INCLUDE filter before request building."""
+    utils = importlib.import_module('evaluation.lm_eval_tasks.utils')
+    split = task.config.test_split
+    if not split or split not in task.dataset:
+        raise ValueError(
+            'Spanish INCLUDE 2.0 requires an available test split before filtering.'
+        )
+
+    source_count = len(task.dataset[split])
+    filtered = utils.process_spanish_include_docs(task.dataset[split])
+    task.dataset[split] = filtered
+    # The task YAML hook may already have run, or may not have been resolved by
+    # the installed lm-eval loader. Store the normalized subset as the split and
+    # clear the hook so only this explicit filter controls scored documents.
+    task.set_config('process_docs', None)
+    task.task_docs = filtered
+    features = getattr(filtered, 'features', None)
+    task.features = (
+        list(features.keys())
+        if features is not None
+        else list(filtered.column_names)
+    )
+    task._training_docs = None
+    task._fewshot_docs = None
+    print(
+        f'[filter] Spanish INCLUDE 2.0: {len(filtered)} Paraguay documents '
+        f'from {source_count} test documents',
+        flush=True,
+    )
+    return len(filtered)
+
+
 def resolve_task_specs_for_evaluation(
     tasks: list[str], task_overrides: Any, task_manager: Any,
     include_path: Any = None,
@@ -906,6 +939,8 @@ def resolve_task_specs_for_evaluation(
             task.fewshot_cfg.split = overrides['fewshot_split']
         if 'metrics' in overrides:
             _restrict_task_metrics(task, overrides['metrics'])
+        if task_name == 'spanish_include_2_0':
+            _filter_spanish_include_task(task)
         if 'test_split' in overrides or 'fewshot_split' in overrides:
             _disable_request_cache_for_split_overrides(task)
         _log_benchmark_start(task)

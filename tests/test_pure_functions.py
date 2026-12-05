@@ -1668,9 +1668,29 @@ def test_include_2_0_tasks_use_paper_protocol_and_zero_shot() -> None:
         FakeDataset([source_row, other_country_row, whitespace_country_row])
     )
     assert [row["country"] for row in spanish_processed.rows] == ["Paraguay"]
-    assert len(utils.process_include_docs(
-        FakeDataset([source_row, other_country_row])
-    ).rows) == 2
+
+    class IncludeTask:
+        def __init__(self) -> None:
+            self.config = SimpleNamespace(test_split="test", process_docs=object())
+            self.dataset = {"test": FakeDataset([source_row, other_country_row])}
+            self.task_docs = self.dataset["test"]
+            self.features = list(FakeDataset.column_names)
+            self._training_docs = None
+            self._fewshot_docs = None
+
+        def set_config(self, key: str, value: object) -> None:
+            setattr(self.config, key, value)
+
+    task = IncludeTask()
+    assert eval_config._filter_spanish_include_task(task) == 1
+    assert [row["country"] for row in task.dataset["test"].rows] == ["Paraguay"]
+    assert task.config.process_docs is None
+    assert task.task_docs is task.dataset["test"]
+
+    assert (
+        len(utils.process_include_docs(FakeDataset([source_row, other_country_row])).rows)
+        == 2
+    )
     with pytest.raises(ValueError, match="no documents.*Paraguay"):
         utils.process_spanish_include_docs(FakeDataset([other_country_row]))
 
