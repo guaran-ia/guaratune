@@ -1724,8 +1724,9 @@ def test_include_2_0_tasks_use_paper_protocol_and_zero_shot() -> None:
 def test_local_copa_es_task_avoids_upstream_transformers_metrics_import() -> None:
     from evaluation.lm_eval_tasks import utils
 
+    task_dir = Path(__file__).resolve().parents[1] / "evaluation/lm_eval_tasks"
     config = eval_config.load_lm_eval_task_yaml(
-        "evaluation/lm_eval_tasks/copa_es.yaml"
+        str(task_dir / "copa_es.yaml")
     )
     assert config["dataset_path"] == "BSC-LT/COPA-es"
     assert config["validation_split"] == "validation"
@@ -1754,7 +1755,7 @@ def test_local_copa_es_task_avoids_upstream_transformers_metrics_import() -> Non
         ("spanish_include_2_0", "spanish"),
     ):
         task = eval_config.load_lm_eval_task_yaml(
-            f"evaluation/lm_eval_tasks/{task_name}.yaml"
+            str(task_dir / f"{task_name}.yaml")
         )
         assert task["dataset_path"] == "epfl-nlp/include-2.0"
         assert task["dataset_name"] == config_name
