@@ -873,6 +873,7 @@ def _filter_spanish_include_task(task: Any) -> int:
     )
     task._training_docs = None
     task._fewshot_docs = None
+    _disable_request_cache_for_task_data(task)
     print(
         f'[filter] Spanish INCLUDE 2.0: {len(filtered)} Paraguay documents '
         f'from {source_count} test documents',
@@ -942,19 +943,19 @@ def resolve_task_specs_for_evaluation(
         if task_name == 'spanish_include_2_0':
             _filter_spanish_include_task(task)
         if 'test_split' in overrides or 'fewshot_split' in overrides:
-            _disable_request_cache_for_split_overrides(task)
+            _disable_request_cache_for_task_data(task)
         _log_benchmark_start(task)
         _add_process_results_context(task)
         resolved.append(task)
     return resolved
 
 
-def _disable_request_cache_for_split_overrides(task: Any) -> None:
-    """Avoid reusing request caches that do not include split names in their key."""
+def _disable_request_cache_for_task_data(task: Any) -> None:
+    """Avoid stale request caches when task data or selected splits change."""
     build_all_requests = getattr(task, 'build_all_requests', None)
     if not callable(build_all_requests):
         return
-    if getattr(build_all_requests, '_split_cache_disabled', False):
+    if getattr(build_all_requests, '_task_data_cache_disabled', False):
         return
 
     @wraps(build_all_requests)
@@ -963,7 +964,7 @@ def _disable_request_cache_for_split_overrides(task: Any) -> None:
         kwargs['rewrite_requests_cache'] = False
         return build_all_requests(*args, **kwargs)
 
-    build_requests_without_stale_cache._split_cache_disabled = True
+    build_requests_without_stale_cache._task_data_cache_disabled = True
     task.build_all_requests = build_requests_without_stale_cache
 
 
