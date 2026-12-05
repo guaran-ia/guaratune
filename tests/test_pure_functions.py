@@ -35,6 +35,43 @@ def test_checkpoint_wrapper_resolves_layer_from_transformers5_partial() -> None:
     ) is layer
 
 
+def test_gemma4_audio_attention_is_forced_to_eager(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from types import ModuleType
+
+    llamafactory = ModuleType("llamafactory")
+    model = ModuleType("llamafactory.model")
+    model_utils = ModuleType("llamafactory.model.model_utils")
+    attention = ModuleType("llamafactory.model.model_utils.attention")
+
+    def configure(config: object, model_args: object) -> None:
+        config._attn_implementation = "sdpa"  # type: ignore[attr-defined]
+
+    attention.configure_attn_implementation = configure  # type: ignore[attr-defined]
+    llamafactory.model = model  # type: ignore[attr-defined]
+    model.model_utils = model_utils  # type: ignore[attr-defined]
+    model_utils.attention = attention  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "llamafactory", llamafactory)
+    monkeypatch.setitem(sys.modules, "llamafactory.model", model)
+    monkeypatch.setitem(sys.modules, "llamafactory.model.model_utils", model_utils)
+    monkeypatch.setitem(
+        sys.modules, "llamafactory.model.model_utils.attention", attention
+    )
+
+    config = SimpleNamespace(
+        model_type="gemma4",
+        text_config=SimpleNamespace(),
+        audio_config=SimpleNamespace(),
+        vision_config=SimpleNamespace(),
+    )
+    llamafactory_train.patch_gemma4_attention_config()
+    attention.configure_attn_implementation(config, SimpleNamespace())
+
+    assert config.text_config._attn_implementation == "sdpa"
+    assert config.vision_config._attn_implementation == "sdpa"
+    assert config.audio_config._attn_implementation == "eager"
+
+
 def test_kuatia_config_uses_compiled_full_and_all_upstream_splits() -> None:
     config = prepare_data.load_config("configs/data/gemma4_cpt.yaml")
     spec = prepare_data.source_specs_from_config(config)["kuatia"]

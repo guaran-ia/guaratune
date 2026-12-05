@@ -1,4 +1,4 @@
-"""Launch LlamaFactory with compatibility for Transformers 5 checkpoint wrappers."""
+"""Launch LlamaFactory with compatibility patches for model loading and checkpointing."""
 
 from __future__ import annotations
 
@@ -72,10 +72,17 @@ def patch_gemma4_attention_config() -> None:
             return
 
         implementation = getattr(config, '_attn_implementation', None)
-        for name in ('text_config', 'audio_config', 'vision_config'):
+        for name in ('text_config', 'vision_config'):
             subconfig = getattr(config, name, None)
             if subconfig is not None and implementation is not None:
                 subconfig._attn_implementation = implementation
+
+        # Gemma4AudioModel rejects SDPA in Transformers, even when the model is
+        # being trained only on text. Model construction instantiates the audio
+        # tower from this nested config, so give it a supported backend explicitly.
+        audio_config = getattr(config, 'audio_config', None)
+        if audio_config is not None:
+            audio_config._attn_implementation = 'eager'
 
     attention.configure_attn_implementation = configure_with_gemma4_subconfigs
     patcher = sys.modules.get('llamafactory.model.patcher')

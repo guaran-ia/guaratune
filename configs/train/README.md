@@ -46,8 +46,9 @@ model:
 Then review `defaults.common.flash_attn` for the target model and GPU stack. Gemma 4
 currently uses `disabled`, LLaMA Factory's value for Transformers' eager attention,
 because its audio tower does not support `sdpa` in the installed Transformers
-implementation, even for text-only CPT. The training launcher also propagates
-that setting to Gemma 4's nested modality configs. For other models, use `sdpa`
+implementation, even for text-only CPT. The training launcher propagates the
+selected backend to Gemma 4's text and vision configs and explicitly sets the
+audio config to eager attention. For other models, use `sdpa`
 when FlashAttention-2 is unsupported by the model head dimension or local CUDA
 environment. Use `fa2` only after a smoke run confirms it works.
 
