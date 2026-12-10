@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from click.testing import CliRunner
 
 from src import analyze_eval_results, eval_benchmark, eval_config, eval_profile, generate_eval_configs, generate_train_configs, llamafactory_train, prepare_data
 from src.train_config import parse_env_assignment
@@ -651,11 +652,11 @@ def test_benchmark_labels_keep_lora_rank_for_same_corpus() -> None:
     ]
 
     expected_labels = [
-        "C7 (Full CPT)",
-        "C7 (LoRA r64)",
-        "C7 (LoRA r128)",
-        "C7 (LoRA r256)",
-        "C7 (LoRA r512)",
+        "Gemma4 4B Full CPT C7",
+        "Gemma4 4B LoRA r64 C7",
+        "Gemma4 4B LoRA r128 C7",
+        "Gemma4 4B LoRA r256 C7",
+        "Gemma4 4B LoRA r512 C7",
     ]
     assert analyze_eval_results.benchmark_model_labels(variants) == expected_labels
 
@@ -678,6 +679,62 @@ def test_benchmark_labels_keep_lora_rank_for_same_corpus() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("second_variant", "trained_labels", "shared"),
+    [
+        ("lora_r256_C7_kuatia_es10_en10", ("Gemma3 4B", "Gemma4 2B"), True),
+        ("full_C7_kuatia_es10_en10", ("Gemma3 4B LoRA r256 C7", "Gemma4 2B Full CPT C7"), False),
+        ("lora_r256_C1_kuatia", ("Gemma3 4B LoRA r256 C7", "Gemma4 2B LoRA r256 C1"), False),
+        ("lora_r64_C7_kuatia_es10_en10", ("Gemma3 4B LoRA r256 C7", "Gemma4 2B LoRA r64 C7"), False),
+    ],
+)
+def test_combined_cli_uses_the_same_labels_in_every_report(
+    tmp_path: Path, second_variant: str, trained_labels: tuple[str, str], shared: bool
+) -> None:
+    models = ("gemma3_4b", "gemma4_2b")
+    evaluation_root = tmp_path / "evaluation"
+    for model, variant, base in zip(
+        models, ("lora_r256_C7_kuatia_es10_en10", second_variant), (0.3, 0.4)
+    ):
+        for run, score in (("base", base), (variant, 0.6)):
+            path = evaluation_root / "experiments" / model / run / "guarani_benchmarks"
+            path.mkdir(parents=True)
+            (path / "results.json").write_text(json.dumps({
+                "results": {"guarani_wnli": {"acc,none": score}},
+            }), encoding="utf-8")
+
+    note = "Trained variants use LoRA r256 with dataset configuration C7:"
+    for language, order in (("all", models), ("gn", models[::-1])):
+        output = tmp_path / language
+        result = CliRunner().invoke(analyze_eval_results.main, [
+            "--model", order[0], "--model", order[1],
+            "--evaluation-root", str(evaluation_root),
+            "--output-dir", str(output), "--benchmark-language", language,
+        ])
+        assert result.exit_code == 0, (result.output, result.exception)
+        reports = list(output.glob("*/*.md"))
+        tables = [path for path in reports if not path.name.endswith(".metadata.md")]
+        assert len(tables) == 4
+        for path in tables:
+            report = path.read_text(encoding="utf-8")
+            for label in ("Gemma3 4B Base", "Gemma4 2B Base", *trained_labels):
+                assert f"| {label} |" in report
+            assert (note in report) == shared
+        benchmark = next(path for path in tables if "score_by_benchmark" in path.name)
+        report = benchmark.read_text(encoding="utf-8")
+        for label in trained_labels:
+            assert f"| Gain {label} |" in report
+        assert "+30.00" in report and "+20.00" in report
+        csv_path, = output.glob("*/*.csv")
+        csv_lines = csv_path.read_text(encoding="utf-8").splitlines()
+        for label in trained_labels:
+            assert any(f",{label},CI {label}," in f"{line}," for line in csv_lines)
+        metadata = list(output.glob("*/*.csv.metadata.md"))
+        assert bool(metadata) == shared
+        if shared:
+            assert note in metadata[0].read_text(encoding="utf-8")
+
+
 def test_merge_rows_sorts_lora_ranks_numerically() -> None:
     rows = [
         {
@@ -694,10 +751,10 @@ def test_merge_rows_sorts_lora_ranks_numerically() -> None:
 
     assert [row["lora_rank"] for row in merged] == [64, 128, 256, 512]
     assert analyze_eval_results.benchmark_model_labels(merged) == [
-        "C7 (LoRA r64)",
-        "C7 (LoRA r128)",
-        "C7 (LoRA r256)",
-        "C7 (LoRA r512)",
+        "Gemma4 4B LoRA r64 C7",
+        "Gemma4 4B LoRA r128 C7",
+        "Gemma4 4B LoRA r256 C7",
+        "Gemma4 4B LoRA r512 C7",
     ]
 
 
@@ -1202,7 +1259,7 @@ def test_benchmark_table_matches_grouped_report_format(tmp_path: Path) -> None:
     assert "| Global MMLU Lite GN (acc) | **38.75 (36.30, 41.20)** | 32.50 (31.52, 33.48) | -6.25 |" in report
     assert "| Belebele GN (acc) | 43.00 | **46.67** | +3.67 |" in report
     assert "| Average | 26.34 | **27.98** | +1.64 |" in report
-    assert "| benchmark | base | C1 (Full CPT) | Gain C1 (Full CPT) |" in report
+    assert "| benchmark | Gemma4 4B Base | Gemma4 4B | Gain Gemma4 4B |" in report
     assert "(-95% CI, +95% CI)" not in report
     assert "FLORES+ EN->GN (chrF++)" in report
     assert "FLORES+ EN->GN (BLEU)" not in report
@@ -1214,14 +1271,14 @@ def test_benchmark_table_matches_grouped_report_format(tmp_path: Path) -> None:
     assert "Gain columns show signed score-point differences" in report
     assert "Values in parentheses are the lower and upper bounds of an approximate 95% confidence interval" in report
     mmlu_row = next(row for row in rows if row.get("benchmark") == "Global MMLU Lite GN (acc)")
-    assert mmlu_row["_standard_errors"] == {"base": 1.25, "C1 (Full CPT)": 0.5}
+    assert mmlu_row["_standard_errors"] == {"Gemma4 4B Base": 1.25, "Gemma4 4B": 0.5}
     assert "standard_errors" not in columns
     assert "_standard_errors" not in report
 
     average_rows, average_columns = analyze_eval_results.language_average_table(
         [base, variant]
     )
-    assert [row['variant'] for row in average_rows] == ['base', 'C1 (Full CPT)']
+    assert [row['variant'] for row in average_rows] == ['Gemma4 4B Base', 'Gemma4 4B']
     average_path = tmp_path / "evaluation_average_score_by_language.md"
     analyze_eval_results.write_language_average_markdown(
         str(average_path), average_rows, average_columns
@@ -1230,7 +1287,7 @@ def test_benchmark_table_matches_grouped_report_format(tmp_path: Path) -> None:
     assert average_report.startswith("# Gemma4 4B (Full CPT)\n\n")
     assert "| Variant | Guarani Average | Guarani Gain | English Average | English Gain | Spanish Average | Spanish Gain |" in average_report
     assert "95% confidence intervals" not in average_report
-    assert "| C1 (Full CPT) |" in average_report
+    assert "| Gemma4 4B |" in average_report
     assert "full_C1_kuatia" not in average_report
     assert "## Variant reference\n* C1: Kuatia" in average_report
     assert "Token totals are the number of tokens" in average_report
@@ -1467,7 +1524,7 @@ def test_language_average_includes_flores_chrf_but_not_bleu_and_formats_ci(
         str(output_path), average_rows, columns
     )
     report = output_path.read_text(encoding="utf-8")
-    assert "| base | **50.00 (49.02, 50.98)** | **--** |  | -- |  | -- |" in report
+    assert "| Gemma4 4B Base | **50.00 (49.02, 50.98)** | **--** |  | -- |  | -- |" in report
     assert analyze_eval_results.default_language_average_table_name() == (
         "evaluation_average_score_by_language.md"
     )
@@ -1549,7 +1606,7 @@ def test_perplexity_report_uses_short_variant_headers_and_reference(tmp_path: Pa
     )
     report = output_path.read_text(encoding="utf-8")
     assert report.startswith("# Gemma4 4B (Full CPT)\n\n")
-    assert "| Perplexity metric | base | C1 (Full CPT) |" in report
+    assert "| Perplexity metric | Gemma4 4B Base | Gemma4 4B |" in report
     assert "| word perplexity | 100.00 | **10.00** |" in report
     assert "coreguapa" not in report.lower()
     assert "## Variant reference" in report
@@ -1588,7 +1645,7 @@ def test_percentage_by_benchmark_csv_includes_variant_confidence_intervals(
     report = output_path.read_text(encoding="utf-8")
     assert output_path.name == "evaluation_percentage_by_benchmark_gemma4_4b.csv"
     assert "Instances" not in report
-    assert "Metric,base,CI base,C1,CI C1" in report
+    assert "Metric,Gemma4 4B Base,CI Gemma4 4B Base,Gemma4 4B,CI Gemma4 4B" in report
     assert '0.500,"[0.480, 0.520]",0.600,"[0.561, 0.639]"' in report
     assert "Gain Global MMLU Lite Normalized Accuracy,--,,20.00%," in report
 

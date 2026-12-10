@@ -606,6 +606,13 @@ instance counts, fallback metrics, BBH subtasks, and standard errors as standalo
 metrics. The score-by-benchmark Markdown report includes signed differences from
 the matching base model.
 
+All evaluation reports use the same variant labels. Base checkpoints are labeled
+`<Model> Base`. When the trained variants share a CPT method and dataset
+configuration (including LoRA rank, when applicable), their labels are just the
+model names. Markdown reports include a shared setup note, and the CSV records it
+in a companion `.csv.metadata.md` file. When setups differ, each trained label
+includes the method and dataset configuration, for example `Gemma4 4B Full CPT C1`.
+
 ##### CLI reference
 
 | Argument | Default | Mandatory | Description |
