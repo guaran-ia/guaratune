@@ -1388,12 +1388,19 @@ def collect_metric_sample_counts(
     evaluation_root: str,
     model_keys: tuple[str, ...],
     profile_names: tuple[str, ...],
+    *,
+    exclude_base: bool = False,
 ) -> dict[str, int]:
     """Collect evaluated sample counts by raw metric name from result artifacts."""
     counts: dict[str, int] = {}
     for path, data in selected_result_artifacts(
         evaluation_root, model_keys, profile_names
     ):
+        if exclude_base:
+            metadata = data.get('metadata')
+            variant = metadata.get('variant') if isinstance(metadata, dict) else None
+            if (variant or metadata_from_path(path, evaluation_root)['variant']) == 'base':
+                continue
         task_counts = data.get('n-samples', {})
         if not isinstance(task_counts, dict):
             task_counts = {}
@@ -1865,6 +1872,8 @@ def pretty_report_csv(
     rows: list[dict[str, Any]],
     metrics: list[str],
     sample_counts: dict[str, int],
+    *,
+    include_gains: bool = True,
 ) -> None:
     """Write grouped benchmark scores, their CIs, and base-relative gains."""
     variants = unique_variant_rows(rows)
@@ -1956,7 +1965,7 @@ def pretty_report_csv(
                     score_cells.extend([f'{displayed:.3f}', ci])
                 writer.writerow(score_cells)
                 gain_column = f'{metric}_gain_base'
-                if any(gain_column in row for row in variants):
+                if include_gains and any(gain_column in row for row in variants):
                     gain_cells = [f'Gain {label}']
                     for row in variants:
                         gain_cells.extend(
@@ -1995,19 +2004,20 @@ def pretty_report_csv(
                         ]
                     )
                 writer.writerow(average_cells)
-                average_gain_cells = ['Average gain']
-                for row, gain in zip(variants, average_gains):
-                    average_gain_cells.extend(
-                        [
-                            '--'
-                            if row.get('variant') == 'base'
-                            else f'{gain:.2f}%'
-                            if gain is not None
-                            else '',
-                            '',
-                        ]
-                    )
-                writer.writerow(average_gain_cells)
+                if include_gains:
+                    average_gain_cells = ['Average gain']
+                    for row, gain in zip(variants, average_gains):
+                        average_gain_cells.extend(
+                            [
+                                '--'
+                                if row.get('variant') == 'base'
+                                else f'{gain:.2f}%'
+                                if gain is not None
+                                else '',
+                                '',
+                            ]
+                        )
+                    writer.writerow(average_gain_cells)
             writer.writerow([])
     write_csv_cpt_metadata(path, variants)
 
@@ -2803,8 +2813,14 @@ def write_benchmark_markdown(
             'times its standard error. Average standard errors assume independent '
             'benchmark estimates. An interval is omitted when the evaluation output '
             'lacks a finite standard error. '
-            'Gain columns show signed score-point differences from the corresponding '
-            'base model; average gains use displayed rounded scores. FLORES+ BLEU '
+        )
+        if any(column.startswith('Gain ') for column in columns):
+            handle.write(
+                'Gain columns show signed score-point differences from the corresponding '
+                'base model; average gains use displayed rounded scores. '
+            )
+        handle.write(
+            'FLORES+ BLEU '
             'is excluded; FLORES+ chrF++ is reported by translation direction.\n'
         )
         write_shared_cpt_note(handle, variants)
@@ -3354,6 +3370,11 @@ def analyze_results(
     help='CPT method(s) to include in reports.',
 )
 @click.option(
+    '--exclude-base',
+    is_flag=True,
+    help='Omit base models and gain comparisons from all reports.',
+)
+@click.option(
     '--output-dir',
     default=DEFAULT_RESULTS_DIR,
     type=click.Path(file_okay=False),
@@ -3391,6 +3412,7 @@ def main(
     benchmark_language: str,
     perplexity_markdown_name: str | None,
     language_average_markdown_name: str | None,
+    exclude_base: bool = False,
 ) -> None:
     """Summarize available evaluation results.
 
@@ -3403,6 +3425,7 @@ def main(
         benchmark_language: Benchmark language to include.
         perplexity_markdown_name: Optional perplexity markdown output filename.
         language_average_markdown_name: Optional language-average output filename.
+        exclude_base: Omit base models and base-relative gains.
 
     Returns:
         None.
@@ -3412,10 +3435,15 @@ def main(
         raise click.ClickException(
             f'No evaluation results found for models: {", ".join(model_keys)}'
         )
+    if exclude_base:
+        rows = [row for row in rows if row.get('training_method') != 'base']
+        if not rows:
+            raise click.ClickException('No trained evaluation results remain after excluding base models.')
 
     all_metrics = metric_columns(rows)
     metrics = main_summary_metric_columns(all_metrics)
-    add_improvement_columns(rows, all_metrics)
+    if not exclude_base:
+        add_improvement_columns(rows, all_metrics)
     output_dir = os.path.join(output_dir, output_name_suffix(model_keys))
     os.makedirs(output_dir, exist_ok=True)
     resolved_benchmark_markdown_name = (
@@ -3432,18 +3460,28 @@ def main(
     )
     benchmark_markdown_path = os.path.join(output_dir, resolved_benchmark_markdown_name)
     sample_counts = collect_metric_sample_counts(
-        evaluation_root, model_keys, profile_names
+        evaluation_root, model_keys, profile_names, exclude_base=exclude_base
     )
-    pretty_report_csv(pretty_csv_path, rows, metrics, sample_counts)
+    pretty_report_csv(
+        pretty_csv_path, rows, metrics, sample_counts, include_gains=not exclude_base
+    )
     benchmark_rows, benchmark_columns = benchmark_table(
         rows, benchmark_language, sample_counts
     )
+    variants = unique_variant_rows(rows)
+    report_model_keys = model_keys
+    if exclude_base:
+        benchmark_columns = [
+            column for column in benchmark_columns if not column.startswith('Gain ')
+        ]
+        included_models = {row['model_key'] for row in variants}
+        report_model_keys = tuple(key for key in model_keys if key in included_models)
     write_benchmark_markdown(
         benchmark_markdown_path,
         benchmark_rows,
         benchmark_columns,
-        model_keys,
-        unique_variant_rows(rows),
+        report_model_keys,
+        variants,
     )
     resolved_language_average_markdown_name = (
         language_average_markdown_name or default_language_average_table_name()
@@ -3455,6 +3493,10 @@ def main(
         output_dir, resolved_language_average_markdown_name
     )
     language_average_rows, language_average_columns = language_average_table(rows)
+    if exclude_base:
+        language_average_columns = [
+            column for column in language_average_columns if not column.endswith('_gain_base')
+        ]
     write_language_average_markdown(
         language_average_markdown_path,
         language_average_rows,
@@ -3464,16 +3506,19 @@ def main(
         output_dir,
         add_method_filename_suffix(TECHNICAL_SHEET_FILE_NAME, cpt_method.lower()),
     )
+    technical_rows = technical_sheet_rows(evaluation_root, model_keys, profile_names)
+    if exclude_base:
+        technical_rows = [row for row in technical_rows if row.get('training_method') != 'base']
     write_technical_sheet(
         technical_sheet_path,
-        unique_variant_rows(rows),
-        technical_sheet_rows(evaluation_root, model_keys, profile_names),
+        variants,
+        technical_rows,
     )
     print(pretty_csv_path)
     print(benchmark_markdown_path)
     print(language_average_markdown_path)
     print(technical_sheet_path)
-    if has_multiple_model_variants(rows):
+    if exclude_base or has_multiple_model_variants(rows):
         resolved_perplexity_markdown_name = (
             perplexity_markdown_name or default_perplexity_table_name(model_keys)
         )
@@ -3488,7 +3533,7 @@ def main(
             perplexity_markdown_path,
             perplexity_rows,
             perplexity_columns,
-            unique_variant_rows(rows),
+            variants,
         )
         print(perplexity_markdown_path)
     else:

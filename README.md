@@ -621,6 +621,7 @@ includes the method and dataset configuration, for example `Gemma4 4B Full CPT C
 | `--evaluation-root` | `outputs/evaluation` | No | Root directory containing evaluation outputs. |
 | `--profile` | All profiles | No | Evaluation profile to include. Repeat the option to include multiple profiles. |
 | `--cpt-method` | `full_lora` | No | CPT methods to include: `full`, `lora`, or `full_lora`. Base model rows remain available for comparison. |
+| `--exclude-base` | Off | No | Report only trained variants. Omits base models and all gain columns or rows, while retaining scores and confidence intervals. |
 | `--output-dir` | `results` | No | Parent directory for model-specific analysis report directories. |
 | `--benchmark-markdown-name` | Auto-generated | No | Benchmark-by-model markdown output filename. |
 | `--benchmark-language` | `all` | No | Benchmark language to include in the comparison table. Supported values: `all`, `en`, `es`, `gn`. |

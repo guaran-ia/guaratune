@@ -734,6 +734,47 @@ def test_combined_cli_uses_the_same_labels_in_every_report(
         if shared:
             assert note in metadata[0].read_text(encoding="utf-8")
 
+    trained_only = tmp_path / "trained-only"
+    result = CliRunner().invoke(analyze_eval_results.main, [
+        "--model", models[0], "--model", models[1],
+        "--evaluation-root", str(evaluation_root),
+        "--output-dir", str(trained_only), "--exclude-base",
+    ])
+    assert result.exit_code == 0, (result.output, result.exception)
+    tables = [
+        path for path in trained_only.glob("*/*.md")
+        if not path.name.endswith(".metadata.md")
+    ]
+    assert len(tables) == 4
+    for path in tables:
+        report = path.read_text(encoding="utf-8")
+        assert " Base" not in report
+        assert "Gain" not in report
+        for label in trained_labels:
+            assert f"| {label} |" in report
+    csv_path, = trained_only.glob("*/*.csv")
+    csv_report = csv_path.read_text(encoding="utf-8")
+    assert " Base" not in csv_report
+    assert "gain" not in csv_report.lower()
+    assert "0.600" in csv_report
+
+
+def test_exclude_base_rejects_base_only_results(tmp_path: Path) -> None:
+    path = tmp_path / "experiments" / "gemma4_2b" / "base" / "guarani_benchmarks"
+    path.mkdir(parents=True)
+    (path / "results.json").write_text(
+        json.dumps({"results": {"guarani_wnli": {"acc,none": 0.4}}}),
+        encoding="utf-8",
+    )
+    output = tmp_path / "reports"
+    result = CliRunner().invoke(analyze_eval_results.main, [
+        "--model", "gemma4_2b", "--evaluation-root", str(tmp_path),
+        "--output-dir", str(output), "--exclude-base",
+    ])
+    assert result.exit_code == 1
+    assert "No trained evaluation results remain" in result.output
+    assert not output.exists()
+
 
 def test_merge_rows_sorts_lora_ranks_numerically() -> None:
     rows = [
