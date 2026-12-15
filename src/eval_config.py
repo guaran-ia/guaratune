@@ -10,6 +10,7 @@ import importlib
 import importlib.util
 import json
 import os
+import random
 import tempfile
 import yaml
 from datetime import datetime, timezone
@@ -30,6 +31,9 @@ HUGGING_FACE_EVALUATION_FALLBACK_TEST_SPLITS = {
     'guarani_global_mmlu_lite': 'test',
     'guarani_wnli': 'dev',
 }
+GUARANI_TRUTHFULQA_TASK = 'guarani_truthfulqa_mc1'
+GUARANI_TRUTHFULQA_DATASET = 'guaran-ia/gn-truthfulqa'
+GUARANI_TRUTHFULQA_FEWSHOT_COUNT = 6
 
 
 if importlib.util.find_spec('lm_eval') is not None:
@@ -848,6 +852,246 @@ def _load_task_with_overrides(
     return task_manager.load(task)['tasks'][task_name]
 
 
+def _row_fingerprint(row: Any) -> str:
+    """Return a stable digest for one dataset row."""
+    payload = json.dumps(
+        row, ensure_ascii=False, sort_keys=True, separators=(',', ':'), default=str
+    )
+    return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+
+
+def _split_fingerprint(split: Any) -> str:
+    """Fingerprint an ordered dataset split by its row contents."""
+    digest = hashlib.sha256()
+    for row in split:
+        digest.update(_row_fingerprint(row).encode('ascii'))
+        digest.update(b'\n')
+    return digest.hexdigest()
+
+
+def _select_dataset_rows(dataset: Any, indices: list[int]) -> Any:
+    """Select rows from a Hugging Face Dataset or a lightweight list fixture."""
+    if callable(getattr(dataset, 'select', None)):
+        return dataset.select(indices)
+    return [dataset[index] for index in indices]
+
+
+def _concatenate_dataset_rows(left: Any, right: Any) -> Any:
+    """Concatenate two row collections while retaining Dataset features."""
+    if len(left) == 0:
+        return right
+    if isinstance(left, list) and isinstance(right, list):
+        return left + right
+    datasets = importlib.import_module('datasets')
+    return datasets.concatenate_datasets([left, right])
+
+
+def prepare_guarani_truthfulqa_dataset(
+    dataset: Any,
+    manifest_path: str,
+    *,
+    sample_indices: Any = None,
+) -> Any:
+    """Persist one random fallback sample and exclude it from scored validation.
+
+    The dataset's ``train`` split is used when it already contains six rows. If
+    it is absent or short, the missing examples are sampled from ``validation``
+    once and recorded in a shared manifest. Later runs reuse the recorded row
+    indices after validating that the source splits have not changed.
+    """
+    validation_split_name = 'validation'
+    train_split_name = 'train'
+    if validation_split_name not in dataset:
+        raise ValueError(
+            f'{GUARANI_TRUTHFULQA_DATASET} must provide a validation split.'
+        )
+
+    validation = dataset[validation_split_name]
+    train = dataset[train_split_name] if train_split_name in dataset else []
+    train_count = len(train)
+    fallback_count = max(0, GUARANI_TRUTHFULQA_FEWSHOT_COUNT - train_count)
+    if fallback_count == 0:
+        return dataset
+
+    validation_count = len(validation)
+    if validation_count <= fallback_count:
+        raise ValueError(
+            f'{GUARANI_TRUTHFULQA_DATASET} has {validation_count} validation rows, '
+            f'but needs at least {fallback_count + 1} distinct rows to fill six '
+            'few-shot examples and leave at least one row for scoring.'
+        )
+
+    seen_row_fingerprints = {
+        _row_fingerprint(row) for row in train
+    } if train_count else set()
+    candidate_indices = []
+    for index, row in enumerate(validation):
+        row_fingerprint = _row_fingerprint(row)
+        if row_fingerprint not in seen_row_fingerprints:
+            candidate_indices.append(index)
+            seen_row_fingerprints.add(row_fingerprint)
+    if len(candidate_indices) < fallback_count:
+        raise ValueError(
+            f'{GUARANI_TRUTHFULQA_DATASET} does not have enough distinct '
+            'validation examples to complete six few-shot examples.'
+        )
+
+    train_fingerprint = _split_fingerprint(train) if train_count else None
+    validation_fingerprint = _split_fingerprint(validation)
+    manifest = {
+        'version': 1,
+        'dataset': GUARANI_TRUTHFULQA_DATASET,
+        'train_split': train_split_name,
+        'validation_split': validation_split_name,
+        'fewshot_count': GUARANI_TRUTHFULQA_FEWSHOT_COUNT,
+        'train_fingerprint': train_fingerprint,
+        'validation_fingerprint': validation_fingerprint,
+        'fallback_count': fallback_count,
+    }
+
+    selection_lock_path = f'{manifest_path}.lock'
+    os.makedirs(os.path.dirname(manifest_path) or '.', exist_ok=True)
+    with open(selection_lock_path, 'a', encoding='utf-8') as lock_file:
+        try:
+            import fcntl
+
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        except ImportError:
+            # The evaluation VM runs on POSIX; this fallback keeps unit tests
+            # and other platforms usable while the atomic manifest replace
+            # still prevents partially written JSON.
+            pass
+
+        try:
+            if os.path.isfile(manifest_path):
+                try:
+                    with open(manifest_path, 'r', encoding='utf-8') as handle:
+                        saved_manifest = json.load(handle)
+                except (OSError, json.JSONDecodeError) as exc:
+                    raise ValueError(
+                        f'Cannot read Guarani TruthfulQA few-shot manifest '
+                        f'{manifest_path}; remove it to draw a new sample.'
+                    ) from exc
+                if not isinstance(saved_manifest, dict):
+                    raise ValueError(
+                        f'Guarani TruthfulQA few-shot manifest {manifest_path} '
+                        'is invalid; remove it to draw a new sample.'
+                    )
+                if any(saved_manifest.get(key) != value for key, value in manifest.items()):
+                    raise ValueError(
+                        f'Guarani TruthfulQA few-shot manifest {manifest_path} '
+                        'does not match the current dataset or split sizes; '
+                        'remove it to draw a new random sample.'
+                    )
+                selected_indices = saved_manifest.get('fallback_indices')
+                if (
+                    not isinstance(selected_indices, list)
+                    or len(selected_indices) != fallback_count
+                    or any(
+                        not isinstance(index, int)
+                        or isinstance(index, bool)
+                        or index < 0
+                        or index not in candidate_indices
+                        for index in selected_indices
+                    )
+                    or len(set(selected_indices)) != fallback_count
+                ):
+                    raise ValueError(
+                        f'Guarani TruthfulQA few-shot manifest {manifest_path} '
+                        'contains an invalid sample; remove it to draw a new sample.'
+                    )
+                saved_hashes = saved_manifest.get('fallback_row_fingerprints')
+                actual_hashes = [
+                    _row_fingerprint(validation[index]) for index in selected_indices
+                ]
+                if saved_hashes != actual_hashes:
+                    raise ValueError(
+                        f'Guarani TruthfulQA few-shot manifest {manifest_path} '
+                        'does not identify the same validation rows; remove it '
+                        'to draw a new random sample.'
+                    )
+            else:
+                rng = sample_indices or random.SystemRandom()
+                selected_indices = rng.sample(candidate_indices, fallback_count)
+                saved_manifest = {
+                    **manifest,
+                    'fallback_indices': selected_indices,
+                    'fallback_row_fingerprints': [
+                        _row_fingerprint(validation[index]) for index in selected_indices
+                    ],
+                }
+                file_descriptor, temporary_path = tempfile.mkstemp(
+                    prefix='.truthfulqa-fewshot-',
+                    suffix='.tmp',
+                    dir=os.path.dirname(manifest_path) or '.',
+                )
+                try:
+                    with os.fdopen(file_descriptor, 'w', encoding='utf-8') as handle:
+                        json.dump(saved_manifest, handle, ensure_ascii=False, indent=2)
+                        handle.write('\n')
+                    os.replace(temporary_path, manifest_path)
+                finally:
+                    if os.path.exists(temporary_path):
+                        os.unlink(temporary_path)
+        finally:
+            try:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            except (ImportError, NameError):
+                pass
+
+    selected_set = set(selected_indices)
+    selected_validation_rows = _select_dataset_rows(validation, selected_indices)
+    remaining_validation_rows = _select_dataset_rows(
+        validation,
+        [index for index in range(validation_count) if index not in selected_set],
+    )
+    dataset[train_split_name] = _concatenate_dataset_rows(
+        train, selected_validation_rows
+    )
+    dataset[validation_split_name] = remaining_validation_rows
+    print(
+        f'[fewshot] Guarani TruthfulQA: reused {len(selected_indices)} '
+        f'persisted validation examples; scoring {len(remaining_validation_rows)} '
+        'remaining validation examples',
+        flush=True,
+    )
+    return dataset
+
+
+def _load_guarani_truthfulqa_task(
+    task_manager: Any,
+    task_name: str,
+    overrides: dict[str, Any],
+    cache_path: str | None,
+) -> Any:
+    """Load TruthfulQA with its persisted few-shot fallback prepared first."""
+    datasets = importlib.import_module('datasets')
+    original_load_dataset = datasets.load_dataset
+    cache_root = os.path.dirname(
+        os.path.abspath(cache_path or 'outputs/evaluation/cache/requests')
+    )
+    manifest_path = os.path.join(
+        cache_root, 'fewshot_selections', 'guarani_truthfulqa_mc1.json'
+    )
+
+    def load_dataset_with_fewshot_fallback(*args: Any, **kwargs: Any) -> Any:
+        dataset_path = kwargs.get('path')
+        if dataset_path is None and args:
+            dataset_path = args[0]
+        dataset = original_load_dataset(*args, **kwargs)
+        if dataset_path == GUARANI_TRUTHFULQA_DATASET:
+            return prepare_guarani_truthfulqa_dataset(dataset, manifest_path)
+        return dataset
+
+    datasets.load_dataset = load_dataset_with_fewshot_fallback
+    try:
+        if overrides:
+            return _load_task_with_overrides(task_manager, task_name, overrides)
+        return task_manager.load(task_name)['tasks'][task_name]
+    finally:
+        datasets.load_dataset = original_load_dataset
+
+
 def _filter_spanish_include_task(task: Any) -> int:
     """Apply the Paraguay-only Spanish INCLUDE filter before request building."""
     utils = importlib.import_module('evaluation.lm_eval_tasks.utils')
@@ -884,7 +1128,7 @@ def _filter_spanish_include_task(task: Any) -> int:
 
 def resolve_task_specs_for_evaluation(
     tasks: list[str], task_overrides: Any, task_manager: Any,
-    include_path: Any = None,
+    include_path: Any = None, cache_path: str | None = None,
 ) -> list[Any]:
     """Load named tasks and apply matrix overrides to their task objects."""
     task_specs = task_specs_for_evaluation(tasks, task_overrides)
@@ -922,7 +1166,23 @@ def resolve_task_specs_for_evaluation(
         else:
             task_spec = task_name
 
-        if isinstance(task_spec, dict):
+        if task_name == GUARANI_TRUTHFULQA_TASK:
+            truthfulqa_overrides = (
+                {
+                    key: value
+                    for key, value in task_spec.items()
+                    if key != 'task'
+                }
+                if isinstance(task_spec, dict)
+                else overrides
+            )
+            task = _load_guarani_truthfulqa_task(
+                task_manager,
+                task_name,
+                truthfulqa_overrides,
+                cache_path,
+            )
+        elif isinstance(task_spec, dict):
             fallback_overrides = {
                 key: value for key, value in task_spec.items() if key != 'task'
             }
@@ -1207,6 +1467,7 @@ def do_run_evaluation(config: dict[str, Any], *, resume: bool = False) -> None:
                 if task_name in task_overrides else None,
                 task_manager,
                 include_path=config.get('include_path'),
+                cache_path=config.get('cache_path'),
             )[0]
             if model_instance is None:
                 model_instance = create_lm_instance(config)

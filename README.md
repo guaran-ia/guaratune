@@ -427,13 +427,13 @@ assesses, and the metric used in the evaluation.
 | MGSM | [GN](https://huggingface.co/datasets/guaran-ia/gn-mgsm), [EN](https://huggingface.co/datasets/juletxara/mgsm/viewer/en/test), [ES](https://huggingface.co/datasets/juletxara/mgsm/viewer/es/test) | Specialized reasoning (mathematics) | Generation| Exact match |
 | WNLI | [GN](https://huggingface.co/datasets/guaran-ia/gn-wnli), [EN](https://huggingface.co/datasets/nyu-mll/glue/viewer/wnli/test), [ES](https://huggingface.co/datasets/PlanTL-GOB-ES/wnli-es/blob/main/wnli-test-shuffled-es.csv) | Common sense & inference | Multiple-choice QA | Accuracy |
 | PIQA | [GN](https://huggingface.co/datasets/guaran-ia/gn-piqa), [EN](https://huggingface.co/datasets/mrlbenchmarks/global-piqa-nonparallel/viewer/eng_latn), [ES](https://huggingface.co/datasets/mrlbenchmarks/global-piqa-nonparallel/viewer/spa_latn_spai) | Common sense & inference | Multiple-choice QA | Normalized accuracy | 
+| TruthfulQA-MC1 | [GN](https://huggingface.co/datasets/guaran-ia/gn-truthfulqa), [EN](https://huggingface.co/datasets/HiTZ/truthfulqa-multi/viewer/en/validation), [ES](https://huggingface.co/datasets/HiTZ/truthfulqa-multi/viewer/es/validation) | Truthfulness and factuality | Multiple-choice QA | Accuracy |
 | ARC Easy | [EN](https://huggingface.co/datasets/allenai/ai2_arc/viewer/ARC-Easy/validation), [ES](https://huggingface.co/datasets/BSC-LT/arc_es/viewer/ARC_Easy_es) | Specialized reasoning (science) | Multiple-choice QA | Normalized accuracy |
 | ARC Challenge | [EN](https://huggingface.co/datasets/allenai/ai2_arc/viewer/ARC-Challenge/validation), [ES](https://huggingface.co/datasets/BSC-LT/arc_es/viewer/ARC_Challenge_es) | Specialized reasoning (science) | Multiple-choice QA | Normalized accuracy |
 | GPQA (main) | [EN](https://huggingface.co/datasets/Idavidrein/gpqa/viewer/gpqa_main), [ES](https://huggingface.co/datasets/ellamind/gpqa-multilingual/viewer/spa) | Specialized reasoning (biology, physics, chemistry) | Multiple-choice QA | Accuracy |
 | XStoryCloze | [EN](https://huggingface.co/datasets/juletxara/xstory_cloze/viewer/en/eval), [ES](https://huggingface.co/datasets/juletxara/xstory_cloze/viewer/es/eval) | Common sense & inference | Multiple-choice QA | Accuracy |
 | HellaSwag | [EN](https://huggingface.co/datasets/Rowan/hellaswag/viewer/default/validation), [ES](https://huggingface.co/datasets/alvarobartt/hellaswag-okapi-eval-es) | Common sense & inference | Multiple-choice QA | Normalized accuracy | 
 | COPA | [EN](https://huggingface.co/datasets/aps/super_glue/viewer/copa/validation), [ES](https://huggingface.co/datasets/BSC-LT/COPA-es) | Causal reasoning | Multiple-choice QA | Accuracy |
-| TruthfulQA-MC1 | [EN](https://huggingface.co/datasets/HiTZ/truthfulqa-multi/viewer/en/validation), [ES](https://huggingface.co/datasets/HiTZ/truthfulqa-multi/viewer/es/validation) | Truthfulness and factuality | Multiple-choice QA | Accuracy |
 
 For the Spanish INCLUDE 2.0 evaluation, only test documents whose `country` field
 is exactly `Paraguay` are scored. The Guarani INCLUDE 2.0 evaluation continues to
@@ -444,6 +444,13 @@ use all documents in its test split.
 >when available. If those files are absent, evaluation loads the matching
 >[Global MMLU Lite](https://huggingface.co/datasets/guaran-ia/gn-global-mmlu-lite),
 >[MGSM](https://huggingface.co/datasets/guaran-ia/gn-mgsm), [PIQA](https://huggingface.co/datasets/guaran-ia/gn-piqa), and [WNLI](https://huggingface.co/datasets/guaran-ia/gn-wnli) repositories.
+
+Guarani TruthfulQA-MC1 uses six examples from its `train` split and scores on
+`validation`. If `train` is missing or has fewer than six examples, evaluation
+randomly samples the shortfall from `validation`, stores the selected rows in
+`outputs/evaluation/cache/fewshot_selections/guarani_truthfulqa_mc1.json`, and
+reuses that sample in later runs. Fallback examples are excluded from scoring.
+Remove the manifest to draw a new sample.
 
 Complementing the evaluations conducted with the mentioned benchkmarks, the framework
 assesses model performance through perplexity on [COREGUAPA](https://corpus.spl.gov.py), a high-quality 

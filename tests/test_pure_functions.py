@@ -1714,6 +1714,7 @@ def test_new_guarani_tasks_use_distinct_fewshot_and_scored_splits() -> None:
             "guarani_mgsm_direct",
             "guarani_wnli",
             "guarani_piqa",
+            "guarani_truthfulqa_mc1",
         ]
         assert suite["task_overrides"]["guarani_mgsm_direct"] == {
             "metrics": ["exact_match"],
@@ -1728,6 +1729,12 @@ def test_new_guarani_tasks_use_distinct_fewshot_and_scored_splits() -> None:
             "test_split": "dev",
         }
         assert "guarani_benchmarks" in matrix["profiles"]["experiments"]["suites"]
+        assert suite["task_overrides"]["guarani_truthfulqa_mc1"] == {
+            "metrics": ["acc"],
+            "num_fewshot": 6,
+            "fewshot_split": "train",
+            "test_split": "validation",
+        }
         assert matrix["suites"]["global_mmlu_lite"]["task_overrides"][
             "guarani_global_mmlu_lite"
         ]["fewshot_split"] == "dev"
@@ -1764,6 +1771,104 @@ def test_guarani_piqa_is_zero_shot_and_available_as_a_benchmark() -> None:
         and "guarani_piqa_acc_norm" in score_spec["metrics"]
         for score_spec in analyze_eval_results.BENCHMARK_SCORE_SPECS
     )
+
+
+def test_guarani_truthfulqa_task_is_added_to_all_evaluation_matrices() -> None:
+    task = eval_config.load_lm_eval_task_yaml(
+        "evaluation/lm_eval_tasks/guarani_truthfulqa_mc1.yaml"
+    )
+    assert task["dataset_path"] == "guaran-ia/gn-truthfulqa"
+    assert task["dataset_name"] == "multiple_choice"
+    assert task["training_split"] == "train"
+    assert task["test_split"] == "validation"
+    assert task["doc_to_choice"] == "{{mc1_targets.choices}}"
+    assert task["doc_to_target"] == 0
+
+    for model in ("gemma3-4", "gemma3-12", "gemma4-2", "gemma4-4", "gemma4-12"):
+        matrix = generate_eval_configs.load_yaml(
+            f"configs/evaluation/{model}_eval_matrix.yaml"
+        )
+        suite = matrix["suites"]["guarani_benchmarks"]
+        assert "guarani_truthfulqa_mc1" in suite["tasks"]
+        assert suite["task_overrides"]["guarani_truthfulqa_mc1"] == {
+            "metrics": ["acc"],
+            "num_fewshot": 6,
+            "fewshot_split": "train",
+            "test_split": "validation",
+        }
+        assert eval_benchmark.find_benchmark_task(
+            matrix, "truthfulqa", "gn", "experiments"
+        ) == ("guarani_truthfulqa_mc1", "guarani_benchmarks")
+
+    assert any(
+        spec["label"] == "TruthfulQA-MC1 GN (acc)"
+        and "guarani_truthfulqa_mc1_acc" in spec["metrics"]
+        for spec in analyze_eval_results.BENCHMARK_SCORE_SPECS
+    )
+
+
+def test_guarani_truthfulqa_fallback_sample_is_random_once_then_reused(
+    tmp_path: Path,
+) -> None:
+    class FakeRandom:
+        def __init__(self, chosen: list[int]) -> None:
+            self.chosen = chosen
+            self.calls = 0
+
+        def sample(self, population: range, count: int) -> list[int]:
+            self.calls += 1
+            assert count == len(self.chosen)
+            assert set(self.chosen) <= set(population)
+            return self.chosen
+
+    rows = [{"id": index, "question": f"Q{index}"} for index in range(8)]
+    manifest_path = str(tmp_path / "fewshot.json")
+    first_random = FakeRandom([3, 1])
+    first_dataset = {"train": rows[:4], "validation": rows[4:]}
+
+    eval_config.prepare_guarani_truthfulqa_dataset(
+        first_dataset, manifest_path, sample_indices=first_random
+    )
+
+    assert first_random.calls == 1
+    assert [row["id"] for row in first_dataset["train"]] == [0, 1, 2, 3, 7, 5]
+    assert [row["id"] for row in first_dataset["validation"]] == [4, 6]
+
+    second_random = FakeRandom([0, 2])
+    second_dataset = {"train": rows[:4], "validation": rows[4:]}
+    eval_config.prepare_guarani_truthfulqa_dataset(
+        second_dataset, manifest_path, sample_indices=second_random
+    )
+
+    assert second_random.calls == 0
+    assert [row["id"] for row in second_dataset["train"]] == [0, 1, 2, 3, 7, 5]
+    assert [row["id"] for row in second_dataset["validation"]] == [4, 6]
+
+
+def test_guarani_truthfulqa_fallback_handles_missing_train_and_rejects_stale_cache(
+    tmp_path: Path,
+) -> None:
+    class FakeRandom:
+        def sample(self, population: range, count: int) -> list[int]:
+            return list(population)[:count]
+
+    rows = [{"id": index, "question": f"Q{index}"} for index in range(8)]
+    manifest_path = str(tmp_path / "fewshot.json")
+    dataset = {"validation": rows}
+    eval_config.prepare_guarani_truthfulqa_dataset(
+        dataset, manifest_path, sample_indices=FakeRandom()
+    )
+
+    assert [row["id"] for row in dataset["train"]] == list(range(6))
+    assert [row["id"] for row in dataset["validation"]] == [6, 7]
+
+    changed_dataset = {
+        "validation": rows[:-1] + [{"id": 99, "question": "changed"}]
+    }
+    with pytest.raises(ValueError, match="does not match the current dataset"):
+        eval_config.prepare_guarani_truthfulqa_dataset(
+            changed_dataset, manifest_path, sample_indices=FakeRandom()
+        )
 
 
 def test_include_2_0_tasks_use_paper_protocol_and_zero_shot() -> None:

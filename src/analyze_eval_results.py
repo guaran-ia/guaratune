@@ -86,6 +86,12 @@ BENCHMARK_SCORE_SPECS = (
         'scale': 100.0,
     },
     {
+        'label': 'TruthfulQA-MC1 GN (acc)',
+        'languages': ('gn',),
+        'metrics': ('guarani_truthfulqa_mc1_acc',),
+        'scale': 100.0,
+    },
+    {
         'label': 'INCLUDE 2.0 GN (em_soft)',
         'languages': ('gn',),
         'metrics': ('guarani_include_2_0_em_soft',),

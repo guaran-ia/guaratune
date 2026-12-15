@@ -55,6 +55,11 @@ The Guarani MGSM, Global MMLU Lite, and WNLI tasks prefer their local files unde
 runner loads that task's complete dataset from its corresponding Guaran-IA
 Hugging Face repository.
 
+Guarani TruthfulQA-MC1 uses `train` for six-shot examples and `validation` for
+scoring. If `train` is short or missing, the runner randomly samples the
+shortfall from `validation`, persists the selected rows in the shared evaluation
+cache, and removes those rows from the scored split.
+
 INCLUDE 2.0 has zero-shot Guarani and Spanish tasks backed by the `guarani` and
 `spanish` configs in `epfl-nlp/include-2.0`. They use the paper's country-aware
 four-choice prompt and report strict and tolerant exact-match scores. The
