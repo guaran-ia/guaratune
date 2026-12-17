@@ -510,6 +510,16 @@ python -m src.eval_config configs/evaluation/generated/smoke/<model_key>/<model_
 python -m src.eval_profile experiments --model <model_key>
 ```
 
+To run all registered models in a profile for one language, use `--language`:
+
+```bash
+python -m src.eval_profile experiments --language spanish
+```
+
+Accepted language names are `english`, `spanish`, `guarani`, or their codes
+`en`, `es`, and `gn`. Language-filtered runs save results in language-specific
+subdirectories so they keep results for the other tasks in each suite.
+
 The profile evaluation run support exclusions:
 
 ```bash
@@ -530,6 +540,7 @@ python -m src.eval_profile experiments --model <model_key> --exclude '<model_key
 | --- | --- | --- | --- |
 | `profile` | `experiments` | No | Generated evaluation profile to run. |
 | `--model` | `None` | No | Model key to run inside the generated profile, for example `gemma4_12b`. |
+| `--language` | `None` | No | Run only tasks for English (`en`), Spanish (`es`), or Guarani (`gn`) across all registered models. |
 | `--exclude` | `None` | No | Config filename, stem, path, or glob pattern to skip. Repeat for multiple exclusions. |
 | `--resume` | Not enabled | No | Resume completed tasks from matching results. Without this flag, start fresh. |
 
