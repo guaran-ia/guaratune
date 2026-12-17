@@ -115,6 +115,8 @@ suites:
     tasks:
       - guarani_mgsm_direct
       - guarani_wnli
+      - guarani_piqa
+      - guarani_truthfulqa_mc1
     task_overrides:
       guarani_mgsm_direct:
         metrics: [exact_match]
@@ -126,6 +128,27 @@ suites:
         num_fewshot: 5
         fewshot_split: train
         test_split: dev
+      guarani_piqa:
+        metrics: [acc_norm]
+        num_fewshot: 0
+      guarani_truthfulqa_mc1:
+        metrics: [acc]
+        num_fewshot: 6
+        fewshot_split: train
+        test_split: validation
+    log_samples: true
+
+  include_2_0:
+    tasks:
+      - guarani_include_2_0
+      - spanish_include_2_0
+    task_overrides:
+      guarani_include_2_0:
+        metrics: [em_hard, em_soft]
+        num_fewshot: 0
+      spanish_include_2_0:
+        metrics: [em_hard, em_soft]
+        num_fewshot: 0
     log_samples: true
 
   english_benchmarks:
@@ -272,6 +295,7 @@ profiles:
       - flores_plus
       - multiwikiqa
       - guarani_benchmarks
+      - include_2_0
       - english_benchmarks
       - spanish_benchmarks
       - perplexity

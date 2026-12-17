@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import datasets
 import hashlib
 import re
-import sacrebleu
 import string
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import datasets
 
 
 MULTIWIKIQA_PUNCTUATION = string.punctuation + '¿¡“”‘’«»…'
@@ -20,6 +21,20 @@ ANSWER_TO_INDEX = {
     'C': 2,
     'D': 3,
 }
+INCLUDE_ANSWER_LETTERS = 'ABCD'
+INCLUDE_SYSTEM_INSTRUCTION = (
+    'You will be given a multiple-choice question from the country named in '
+    'the question. Before responding, analyze the question and answer options. '
+    'You can do any reasoning; however, you MUST put your answer inside the '
+    'answer tag: <answer>A/B/C/D</answer>. Do not include any other text on '
+    'that line.'
+)
+INCLUDE_ANSWER_TAG_RE = re.compile(
+    r'<answer>\s*([A-D])\s*</answer>', re.IGNORECASE
+)
+INCLUDE_ANSWER_TAG_CONTENT_RE = re.compile(
+    r'<answer>(.*?)</answer>', re.IGNORECASE | re.DOTALL
+)
 
 
 def clean_option(value: Any) -> str:
@@ -51,6 +66,115 @@ def answer_index(value: Any) -> int:
         raise ValueError(f'Unsupported answer label: {answer}')
 
     return ANSWER_TO_INDEX[answer]
+
+
+def process_include_docs(dataset: datasets.Dataset) -> datasets.Dataset:
+    """Normalize INCLUDE-2.0 rows to four choices and an A-D answer target."""
+    def process_doc(doc: dict[str, Any]) -> dict[str, Any]:
+        # The published Hub dataset uses ``choices`` and an A-D answer label.
+        # Keep accepting the earlier ``options`` plus numeric-answer layout so
+        # locally cached/prepared copies remain usable.
+        choices = doc.get('choices', doc.get('options'))
+        if not isinstance(choices, (list, tuple)) or len(choices) != 4:
+            raise ValueError('INCLUDE-2.0 rows must contain exactly four options.')
+
+        raw_answer = doc.get('answer')
+        answer_label = str(raw_answer).strip().upper()
+        if answer_label in ANSWER_TO_INDEX:
+            answer = ANSWER_TO_INDEX[answer_label]
+        else:
+            try:
+                answer = int(raw_answer)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    'INCLUDE-2.0 answer must be an A-D label or an index from 0 to 3.'
+                ) from exc
+            if answer not in range(4):
+                raise ValueError(f'Unsupported INCLUDE-2.0 answer index: {answer}')
+
+        country = str(doc.get('country', '')).strip()
+        if not country:
+            raise ValueError('INCLUDE-2.0 rows must include their country.')
+        return {
+            **doc,
+            'country': country,
+            'choices': [clean_option(option) for option in choices],
+            'answer_letter': INCLUDE_ANSWER_LETTERS[answer],
+        }
+
+    return dataset.map(process_doc)
+
+
+def process_spanish_include_docs(dataset: datasets.Dataset) -> datasets.Dataset:
+    """Keep Paraguay-only Spanish INCLUDE rows and normalize their fields."""
+    paraguay_docs = dataset.filter(lambda doc: doc.get('country') == 'Paraguay')
+    if len(paraguay_docs) == 0:
+        raise ValueError(
+            'Spanish INCLUDE 2.0 evaluation found no documents with country '
+            "equal to 'Paraguay'."
+        )
+
+    return process_include_docs(paraguay_docs)
+
+
+def doc_to_include_text(doc: dict[str, Any]) -> str:
+    """Format one INCLUDE-2.0 item and its answer-format instructions."""
+    labels = INCLUDE_ANSWER_LETTERS
+    choices = doc['choices']
+    return (
+        f'{INCLUDE_SYSTEM_INSTRUCTION}\n\n'
+        f"Question from {str(doc['country']).strip()}: "
+        f"{str(doc['question']).strip()}\n"
+        + '\n'.join(
+            f'{label}. {clean_option(choice)}'
+            for label, choice in zip(labels, choices)
+        )
+        + '\nAnswer:'
+    )
+
+
+def include_answer_hard(response: str) -> str:
+    """Return only a well-formed answer tag containing a single A-D letter."""
+    match = INCLUDE_ANSWER_TAG_RE.search(response)
+    return match.group(1).upper() if match else ''
+
+
+def include_answer_soft(response: str) -> str:
+    """Extract an INCLUDE answer with the paper's tolerant fallback patterns."""
+    tagged_content = INCLUDE_ANSWER_TAG_CONTENT_RE.search(response)
+    if tagged_content:
+        match = re.search(r'\b([A-D])\b', tagged_content.group(1), re.IGNORECASE)
+        if match:
+            return match.group(1).upper()
+
+    answer_phrase = re.search(
+        r'\b(?:the\s+)?answer\s*(?:is|:)\s*([A-D])\b',
+        response,
+        re.IGNORECASE,
+    )
+    if answer_phrase:
+        return answer_phrase.group(1).upper()
+
+    leading_letter = re.match(r'^\s*([A-D])(?:[.)]\s*.*)?\s*$', response, re.I | re.S)
+    if leading_letter:
+        return leading_letter.group(1).upper()
+
+    bare_letter = re.fullmatch(r'\s*([A-D])\s*', response, re.IGNORECASE)
+    return bare_letter.group(1).upper() if bare_letter else ''
+
+
+def process_include_results(
+    doc: dict[str, Any], results: list[str]
+) -> dict[str, float]:
+    """Score strict answer-tag extraction and the tolerant fallback parser."""
+    response = str(results[0]) if results else ''
+    target = str(doc['answer_letter']).strip().upper()
+    if target not in INCLUDE_ANSWER_LETTERS:
+        raise ValueError(f'Unsupported INCLUDE-2.0 target: {target!r}')
+    return {
+        'em_hard': float(include_answer_hard(response) == target),
+        'em_soft': float(include_answer_soft(response) == target),
+    }
 
 
 def process_copa_docs(dataset: datasets.Dataset) -> datasets.Dataset:
@@ -238,6 +362,21 @@ def process_spanish_gpqa_docs(dataset: datasets.Dataset) -> datasets.Dataset:
     return process_spanish_gpqa_main_docs(dataset.filter(is_diamond_doc))
 
 
+def process_docs_copa_es(dataset: datasets.Dataset) -> datasets.Dataset:
+    """Match the Spanish COPA task's answer-choice casing without upstream utils."""
+    def lowercase_first_letter(text: str) -> str:
+        return text[:1].lower() + text[1:] if text else text
+
+    def process_doc(doc: dict[str, Any]) -> dict[str, Any]:
+        return {
+            **doc,
+            'choice1': lowercase_first_letter(doc['choice1']),
+            'choice2': lowercase_first_letter(doc['choice2']),
+        }
+
+    return dataset.map(process_doc)
+
+
 def process_global_mmlu_docs(dataset: datasets.Dataset) -> datasets.Dataset:
     """Convert Guarani Global-MMLU-Lite JSONL rows to lm-eval MCQA rows.
 
@@ -288,6 +427,8 @@ def _process_flores_plus_direction(
     dataset: Any, source_config: str, target_config: str
 ) -> Any:
     """Join aligned FLORES+ language configs by row id for one translation direction."""
+    import datasets
+
     if len(dataset) == 0:
         return dataset
 
@@ -571,6 +712,8 @@ def aggregate_chrf_plus_plus(items: list[tuple[str, str]]) -> float:
     Returns:
         sacrebleu corpus chrF++ score.
     """
+    import sacrebleu
+
     references = [reference for reference, _ in items]
     predictions = [prediction for _, prediction in items]
     return sacrebleu.corpus_chrf(predictions, [references], word_order=2).score

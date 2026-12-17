@@ -42,8 +42,9 @@ Gemma 4 variants.
 
 | Model                        | Parameters | Requiered GPU Memory |
 | ---------------------------- | ---------- | ------------------ | 
-| google/gemma-4-E2B           | 2B         | ~55 GB (bf16)      |
-| google/gemma-4-E4B           | 4B         | ~80 GB (bf16)      |
+| google/gemma-3-4B            | 4B         | ~55 GB (bf16)      |
+| google/gemma-4-E2B           | 5B (active 2B)         | ~55 GB (bf16)      |
+| google/gemma-4-E4B           | 8B (active 4B)         | ~80 GB (bf16)      |
 | google/gemma-4-12B           | 12B        | ~93 GB (bf16)*     |
 
 * Text-only CPT, freezing audio and vision.
@@ -150,28 +151,28 @@ scripts/run_pipeline.sh --model <model_key>
 
 ### CLI reference
 
-| Argument | Default | Description |
-| --- | --- | --- |
-| `--model MODEL_KEY` | Required | Model key declared in `configs/train/*_cpt_matrix.yaml` (e.g., gemma4_4b). |
-| `--profile PROFILE` | `experiments` | Training and evaluation profile to generate and run. |
-| `--data DATA_CONFIG` | All data configurations | Data configuration to run, for example `C1` or `C1_kuatia`. Repeat to run multiple data configurations. |
-| `--corpus DATA_CONFIG` | All data configurations | Alias for `--data`. |
-| `--config DATA_CONFIG` | All data configurations | Alias for `--data`. |
-| `--data-config-file PATH` | `configs/data/gemma4_cpt.yaml` | Data preparation config file used to resolve corpora and prepare missing data artifacts. |
-| `--method METHOD` | All CPT methods | CPT method to run. Supported forms include `full`, `lora`, `lora64`, `lora_r64`, `lora:64`, and quoted forms such as `"lora 64"`. Repeat to run multiple methods. |
-| `--eval-matrix PATH` | Auto-detected by model key | Evaluation matrix file. When omitted, the script finds the matrix in `configs/evaluation/*_eval_matrix.yaml` whose `model.key` matches `--model`. |
-| `--eval-suite SUITE` | All evaluation suites | Evaluation suite to run, for example `perplexity` or `global_mmlu_lite`. Repeat to run multiple suites. |
-| `--no-eval-base` | `False` | Exclude base-model evaluations from the selected evaluation configs. |
-| `--skip-evaluation` | `False` | Skip evaluation config generation and execution. |
-| `--skip-analysis` | `False` | Skip evaluation result analysis. |
-| `--benchmark-language LANG` | `all` | Benchmark language for the comparison table produced by `src.analyze_eval_results`. Supported values are defined by that script. |
-| `--env-file PATH` | `.env` | Local secret env file forwarded to training through `src.train_config`. |
-| `--cleanup-checkpoints BOOL` | `true` | Remove checkpoint directories after each successful training run; retain the final root model. |
-| `--cleanup-optimizers BOOL` | `true` | Pass optimizer cleanup setting to `src.train_config`. |
-| `--force-data-prep` | `False` | Run data preparation even if required artifacts already exist. |
-| `--no-overwrite` | `False` | Do not overwrite generated training or evaluation configs during preparation. |
-| `--dry-run` | `False` | Print selected training configs without launching training, evaluation, or analysis. |
-| `-h`, `--help` | `False` | Show script help and exit. |
+| Argument | Default | Mandatory | Description |
+| --- | --- | --- | --- |
+| `--model MODEL_KEY` | --- | Yes | Model key declared in `configs/train/*_cpt_matrix.yaml` (e.g., gemma4_4b). |
+| `--profile PROFILE` | `experiments` | No | Training and evaluation profile to generate and run. |
+| `--data DATA_CONFIG` | All data configurations | No | Data configuration to run, for example `C1` or `C1_kuatia`. Repeat to run multiple data configurations. |
+| `--corpus DATA_CONFIG` | All data configurations | No | Alias for `--data`. |
+| `--config DATA_CONFIG` | All data configurations | No | Alias for `--data`. |
+| `--data-config-file PATH` | `configs/data/gemma4_cpt.yaml` | No | Data preparation config file used to resolve corpora and prepare missing data artifacts. |
+| `--method METHOD` | All CPT methods | No | CPT method to run. Supported forms include `full`, `lora`, `lora64`, `lora_r64`, `lora:64`, and quoted forms such as `"lora 64"`. Repeat to run multiple methods. |
+| `--eval-matrix PATH` | Auto-detected by model key | No | Evaluation matrix file. When omitted, the script finds the matrix in `configs/evaluation/*_eval_matrix.yaml` whose `model.key` matches `--model`. |
+| `--eval-suite SUITE` | All evaluation suites | No | Evaluation suite to run, for example `perplexity` or `global_mmlu_lite`. Repeat to run multiple suites. |
+| `--no-eval-base` | `False` | No | Exclude base-model evaluations from the selected evaluation configs. |
+| `--skip-evaluation` | `False` | No | Skip evaluation config generation and execution. |
+| `--skip-analysis` | `False` | No | Skip evaluation result analysis. |
+| `--benchmark-language LANG` | `all` | No | Benchmark language for the comparison table produced by `src.analyze_eval_results`. Supported values are defined by that script. |
+| `--env-file PATH` | `.env` | No | Local secret env file forwarded to training through `src.train_config`. |
+| `--cleanup-checkpoints BOOL` | `true` | No | Remove checkpoint directories after each successful training run; retain the final root model. |
+| `--cleanup-optimizers BOOL` | `true` | No | Pass optimizer cleanup setting to `src.train_config`. |
+| `--force-data-prep` | `False` | No | Run data preparation even if required artifacts already exist. |
+| `--no-overwrite` | `False` | No | Do not overwrite generated training or evaluation configs during preparation. |
+| `--dry-run` | `False` | No | Print selected training configs without launching training, evaluation, or analysis. |
+| `-h`, `--help` | `False` | No | Show script help and exit. |
 
 ### Examples
 
@@ -191,17 +192,14 @@ can also be run step by step.
 
 ### 1. Data preparation
 
-To prevent training and validation leakage, the Kuatia train and validation splits were defined manually in `data/kuatia_config.yaml`. Before splitting, we excluded corpora included 
-in Kuatia but intended for benchmarking, such as Flores-200, Belebele, and MultiWikiQA, as well as the instruction-tuning corpus Alpaca. We also excluded the AmericasNLP corpora, [Glot500](https://huggingface.co/datasets/cis-lmu/Glot500), and [MaLA-monolingual](https://huggingface.co/datasets/MaLA-LM/mala-monolingual-split) because they are sourced from Flores-200, which provides 
-the passages used in the Belebele benchmark.
+To prevent training and validation leakage, the pipeline loads Kuatia's `compiled_full` subset and reads its records across the upstream splits. Project-level source assignments in `data/kuatia_config.yaml` determine how each corpus is assigned because some upstream split labels are incorrect. Kuatia 2.0's `nature` field determines whether each document is natural or synthetic. Test, instruction, and excluded sources are not added to CPT corpora. See the [Kuatia dataset card](https://huggingface.co/datasets/guaran-ia/kuatia) for its subset and metadata description.
 
 To avoid "catastrophic forgetting" where the model forgets its old knowledge as 
 it learns new things, CPT is proposed to be conducted through several data mixture
-configurations that combine Guarani with Spanish and English. A refined 
-version of [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu), 
-the collection of high-quality educational web pages developed by Hugging Face, is 
-used to include English in the training process. Similarly, a refined version of the 
-Spanish translation of [FineWeb-Edu](https://huggingface.co/datasets/TokenHaven/FineWeb-Edu-Spanish), is used in some configurations of the training set, as shown below
+configurations that combine Guarani with Spanish and English. The refined
+[English FineWeb-Edu](https://huggingface.co/datasets/guaran-ia/fineweb-edu-refined)
+and [Spanish FineWeb-Edu](https://huggingface.co/datasets/guaran-ia/fineweb-edu-es-refined)
+variants are used in the training mixtures below.
 
 - `C1_kuatia`: Kuatia.
 - `C2_kuatia_no_synthetic`: Kuatia but excluding synthetic documents.
@@ -217,6 +215,9 @@ The configured percentages are approximate token proportions: the sampler keeps 
 documents and stops after reaching the requested proportion, so the final token count can 
 be slightly above the requested amount. Train and validation FineWeb-Edu selections are 
 stored separately so the same selected document is not used in both splits.
+Before sampling FineWeb selections, preparation scans each configured source and
+reports its usable document, word, and tokenizer-token totals. It fails if the
+combined train and validation token quotas cannot be met.
 
 > [!IMPORTANT]  
 > The data preparation procedure is config-backed and can be executed by running 
@@ -260,11 +261,12 @@ JSONL file.
 
 #### CLI reference
 
-| Argument | Default | Description |
-| --- | --- | --- |
-| `--output-dir` | `None` | Override the output directory defined in the data config. |
-| `--overwrite` | `False` | Replace existing generated data artifacts. |
-| `--preflight-only` | `False` | Print source and corpus metadata and exit without writing artifacts. |
+| Argument | Default | Mandatory | Description |
+| --- | --- | --- | --- |
+| `--output-dir` | `None` | No | Override the output directory defined in the data config. |
+| `--overwrite` | `False` | No | Replace existing generated data artifacts. |
+| `--env-file` | `.env` | No | Load Hugging Face credentials for gated datasets; existing process variables take precedence. |
+| `--preflight-only` | `False` | No | Print source and corpus metadata and exit without writing artifacts. |
 
 #### Add new datasets
 
@@ -303,11 +305,11 @@ The smoke profile contains one short LoRA run on `C1_kuatia`, while the experime
 
 ##### CLI reference
 
-| Argument | Default | Description |
-| --- | --- | --- |
-| `--model` | Required | Model key (e.g., gemma4_4b) whose training matrix is stored in `configs/train`. |
-| `--profile` | All profiles | Profile to generate. Repeat the argument to generate multiple profiles. |
-| `--overwrite` | `False` | Replace existing generated YAML files and W&B environment file. |
+| Argument | Default | Mandatory | Description |
+| --- | --- | --- | --- |
+| `--model` | --- | Yes | Model key (e.g., gemma4_4b) whose training matrix is stored in `configs/train`. |
+| `--profile` | All profiles | No | Profile to generate. Repeat the argument to generate multiple profiles. |
+| `--overwrite` | `False` | No | Replace existing generated YAML files and W&B environment file. |
 
 >[!Note]
 >New training configurations can be added by following the instructions presented 
@@ -353,14 +355,14 @@ python -m src.train_profile experiments --model <model_key> --exclude '<model_ke
 
 ##### CLI reference
 
-| Argument | Default | Description |
-| --- | --- | --- |
-| `profile` | `experiments` | Generated training profile to run. |
-| `--model` | `None` | Model key to run inside the generated profile, for example `gemma4_4b`. |
-| `--env-file` | `.env` | Local secret environment file forwarded to each training run. |
-| `--exclude` | None | Config filename, stem, path, or glob pattern to skip. Repeat for multiple exclusions. |
-| `--cleanup-checkpoints BOOL` | `true` | Remove checkpoint directories after each successful training run; retain the final root model. |
-| `--cleanup-optimizers` | `True` | Remove `optimizer.pt` files after each training run to save disk space. |
+| Argument | Default | Mandatory | Description |
+| --- | --- | --- | --- |
+| `profile` | `experiments` | No | Generated training profile to run. |
+| `--model` | `None` | No | Model key to run inside the generated profile, for example `gemma4_4b`. |
+| `--env-file` | `.env` | No | Local secret environment file forwarded to each training run. |
+| `--exclude` | None | No | Config filename, stem, path, or glob pattern to skip. Repeat for multiple exclusions. |
+| `--cleanup-checkpoints BOOL` | `true` | No | Remove checkpoint directories after each successful training run; retain the final root model. |
+| `--cleanup-optimizers` | `True` | No | Remove `optimizer.pt` files after each training run to save disk space. |
 
 >[!Note]
 >Training wrappers remove `checkpoint-N` directories by default only after the
@@ -388,12 +390,12 @@ python -m src.train_config 'configs/train/generated/experiments/<model_key>/<mod
 
 ##### CLI reference
 
-| Argument | Default | Description |
-| --- | --- | --- |
-| `config_patterns` | Required | One or more generated LLaMA Factory training config paths or glob patterns. |
-| `--env-file` | `.env` | Local secret environment file containing values such as `HF_TOKEN` and `WANDB_API_KEY`. |
-| `--cleanup-checkpoints BOOL` | `true` | Remove checkpoint directories after each successful training run; retain the final root model. |
-| `--cleanup-optimizers` | `True` | Remove `optimizer.pt` files after training completes to save disk space. |
+| Argument | Default | Mandatory | Description |
+| --- | --- | --- | --- |
+| `config_patterns` | --- | Yes | One or more generated LLaMA Factory training config paths or glob patterns. |
+| `--env-file` | `.env` | No | Local secret environment file containing values such as `HF_TOKEN` and `WANDB_API_KEY`. |
+| `--cleanup-checkpoints BOOL` | `true` | No | Remove checkpoint directories after each successful training run; retain the final root model. |
+| `--cleanup-optimizers` | `True` | No | Remove `optimizer.pt` files after training completes to save disk space. |
 
 > [!Tip]
 > For multi-GPU or DeepSpeed runs, set the LLaMA Factory torchrun environment 
@@ -420,21 +422,35 @@ assesses, and the metric used in the evaluation.
 | Belele | [GN](https://huggingface.co/datasets/facebook/belebele/viewer/grn_Latn), [EN](https://huggingface.co/datasets/facebook/belebele/viewer/eng_Latn), [ES](https://huggingface.co/datasets/facebook/belebele/viewer/spa_Latn) | Reading comprenhension | Multiple-choice QA | Accuracy |
 | MultiWiki-QA | [GN](https://huggingface.co/datasets/alexandrainst/multi-wiki-qa/viewer/gn), [EN](https://huggingface.co/datasets/alexandrainst/multi-wiki-qa/viewer/en), [ES](https://huggingface.co/datasets/alexandrainst/multi-wiki-qa/viewer/es) | Reading comprenhension | Generation | F1, Exact match |
 | Flores+ | [GN](https://huggingface.co/datasets/openlanguagedata/flores_plus/viewer/gug_Latn/dev), [EN](https://huggingface.co/datasets/openlanguagedata/flores_plus/viewer/eng_Latn/dev), [ES](https://huggingface.co/datasets/openlanguagedata/flores_plus/viewer/spa_Latn/dev) | Translation | Generation | BLEU, chrf++ |
-| Global MMLU Lite | [GN](data/evaluation/global-mmlu-lite), [EN](https://huggingface.co/datasets/CohereLabs/Global-MMLU-Lite/viewer/en/test), [ES](https://huggingface.co/datasets/CohereLabs/Global-MMLU-Lite/viewer/es/test) | General knowledge | Multiple-choice QA | Accuracy |
-| MGSM | [GN](data/evaluation/mgsm), [EN](https://huggingface.co/datasets/juletxara/mgsm/viewer/en/test), [ES](https://huggingface.co/datasets/juletxara/mgsm/viewer/es/test) | Specialized reasoning (mathematics) | Generation| Exact match |
+| Global MMLU Lite | [GN](https://huggingface.co/datasets/guaran-ia/gn-global-mmlu-lite), [EN](https://huggingface.co/datasets/CohereLabs/Global-MMLU-Lite/viewer/en/test), [ES](https://huggingface.co/datasets/CohereLabs/Global-MMLU-Lite/viewer/es/test) | General knowledge | Multiple-choice QA | Accuracy |
+| INCLUDE 2.0 | [GN](https://huggingface.co/datasets/epfl-nlp/include-2.0/viewer/guarani), [ES](https://huggingface.co/datasets/epfl-nlp/include-2.0/viewer/spanish) | Regional and global knowledge | Multiple-choice QA | Exact match (strict and tolerant) |
+| MGSM | [GN](https://huggingface.co/datasets/guaran-ia/gn-mgsm), [EN](https://huggingface.co/datasets/juletxara/mgsm/viewer/en/test), [ES](https://huggingface.co/datasets/juletxara/mgsm/viewer/es/test) | Specialized reasoning (mathematics) | Generation| Exact match |
+| WNLI | [GN](https://huggingface.co/datasets/guaran-ia/gn-wnli), [EN](https://huggingface.co/datasets/nyu-mll/glue/viewer/wnli/test), [ES](https://huggingface.co/datasets/PlanTL-GOB-ES/wnli-es/blob/main/wnli-test-shuffled-es.csv) | Common sense & inference | Multiple-choice QA | Accuracy |
+| PIQA | [GN](https://huggingface.co/datasets/guaran-ia/gn-piqa), [EN](https://huggingface.co/datasets/mrlbenchmarks/global-piqa-nonparallel/viewer/eng_latn), [ES](https://huggingface.co/datasets/mrlbenchmarks/global-piqa-nonparallel/viewer/spa_latn_spai) | Common sense & inference | Multiple-choice QA | Normalized accuracy | 
+| TruthfulQA-MC1 | [GN](https://huggingface.co/datasets/guaran-ia/gn-truthfulqa), [EN](https://huggingface.co/datasets/HiTZ/truthfulqa-multi/viewer/en/validation), [ES](https://huggingface.co/datasets/HiTZ/truthfulqa-multi/viewer/es/validation) | Truthfulness and factuality | Multiple-choice QA | Accuracy |
 | ARC Easy | [EN](https://huggingface.co/datasets/allenai/ai2_arc/viewer/ARC-Easy/validation), [ES](https://huggingface.co/datasets/BSC-LT/arc_es/viewer/ARC_Easy_es) | Specialized reasoning (science) | Multiple-choice QA | Normalized accuracy |
 | ARC Challenge | [EN](https://huggingface.co/datasets/allenai/ai2_arc/viewer/ARC-Challenge/validation), [ES](https://huggingface.co/datasets/BSC-LT/arc_es/viewer/ARC_Challenge_es) | Specialized reasoning (science) | Multiple-choice QA | Normalized accuracy |
 | GPQA (main) | [EN](https://huggingface.co/datasets/Idavidrein/gpqa/viewer/gpqa_main), [ES](https://huggingface.co/datasets/ellamind/gpqa-multilingual/viewer/spa) | Specialized reasoning (biology, physics, chemistry) | Multiple-choice QA | Accuracy |
-| WNLI | [GN](data/evaluation/wnli), [EN](https://huggingface.co/datasets/nyu-mll/glue/viewer/wnli/test), [ES](https://huggingface.co/datasets/PlanTL-GOB-ES/wnli-es/blob/main/wnli-test-shuffled-es.csv) | Common sense & inference | Multiple-choice QA | Accuracy |
 | XStoryCloze | [EN](https://huggingface.co/datasets/juletxara/xstory_cloze/viewer/en/eval), [ES](https://huggingface.co/datasets/juletxara/xstory_cloze/viewer/es/eval) | Common sense & inference | Multiple-choice QA | Accuracy |
-| HellaSwag | [EN](https://huggingface.co/datasets/Rowan/hellaswag/viewer/default/validation), [ES](https://huggingface.co/datasets/alvarobartt/hellaswag-okapi-eval-es) | Common sense & inference | Multiple-choice QA | Normalized accuracy |
-| PIQA | [EN](https://huggingface.co/datasets/mrlbenchmarks/global-piqa-nonparallel/viewer/eng_latn), [ES](https://huggingface.co/datasets/mrlbenchmarks/global-piqa-nonparallel/viewer/spa_latn_spai) | Common sense & inference | Multiple-choice QA | Normalized accuracy | 
+| HellaSwag | [EN](https://huggingface.co/datasets/Rowan/hellaswag/viewer/default/validation), [ES](https://huggingface.co/datasets/alvarobartt/hellaswag-okapi-eval-es) | Common sense & inference | Multiple-choice QA | Normalized accuracy | 
 | COPA | [EN](https://huggingface.co/datasets/aps/super_glue/viewer/copa/validation), [ES](https://huggingface.co/datasets/BSC-LT/COPA-es) | Causal reasoning | Multiple-choice QA | Accuracy |
-| TruthfulQA-MC1 | [EN](https://huggingface.co/datasets/HiTZ/truthfulqa-multi/viewer/en/validation), [ES](https://huggingface.co/datasets/HiTZ/truthfulqa-multi/viewer/es/validation) | Truthfulness and factuality | Multiple-choice QA | Accuracy |
+
+For the Spanish INCLUDE 2.0 evaluation, only test documents whose `country` field
+is exactly `Paraguay` are scored. The Guarani INCLUDE 2.0 evaluation continues to
+use all documents in its test split.
 
 >[!Note]
->A Guarani version of Global MMLU Lite, MGSM, and WLNI were 
->created by language experts and are available at `data/evaluation`. 
+>Guarani Global MMLU Lite, MGSM, and WNLI use local files under `data/evaluation`
+>when available. If those files are absent, evaluation loads the matching
+>[Global MMLU Lite](https://huggingface.co/datasets/guaran-ia/gn-global-mmlu-lite),
+>[MGSM](https://huggingface.co/datasets/guaran-ia/gn-mgsm), [PIQA](https://huggingface.co/datasets/guaran-ia/gn-piqa), and [WNLI](https://huggingface.co/datasets/guaran-ia/gn-wnli) repositories.
+
+Guarani TruthfulQA-MC1 uses six examples from its `train` split and scores on
+`validation`. If `train` is missing or has fewer than six examples, evaluation
+randomly samples the shortfall from `validation`, stores the selected rows in
+`outputs/evaluation/cache/fewshot_selections/guarani_truthfulqa_mc1.json`, and
+reuses that sample in later runs. Fallback examples are excluded from scoring.
+Remove the manifest to draw a new sample.
 
 Complementing the evaluations conducted with the mentioned benchkmarks, the framework
 assesses model performance through perplexity on [COREGUAPA](https://corpus.spl.gov.py), a high-quality 
@@ -459,14 +475,19 @@ This writes config files under:
 > - Guarani, English, and Spanish benchmark tasks are grouped in the evaluation matrix suites.
 
 Evaluation results, samples, and request caches are stored under `outputs/evaluation/`. 
+Profile runs checkpoint each benchmark task in its `results.json`, but every
+execution starts fresh by default. Add `--resume` after a failure to skip completed
+tasks and continue with remaining available tasks in generated config order. Task
+order, including language order within a suite, follows the evaluation matrix.
+Tasks skipped because their data is unavailable remain retryable on a later run.
 
 ##### CLI reference
 
-| Argument | Default | Description |
-| --- | --- | --- |
-| `--matrix` | Required | Evaluation matrix YAML file used to generate lm-evaluation-harness configs. |
-| `--profile` | All profiles | Profile to generate. Repeat the argument to generate multiple profiles. |
-| `--overwrite` | `False` | Replace existing generated YAML files. |
+| Argument | Default | Mandatory | Description |
+| --- | --- | --- | --- |
+| `--matrix` | --- | Yes | Evaluation matrix YAML file used to generate lm-evaluation-harness configs. |
+| `--profile` | All profiles | No | Profile to generate. Repeat the argument to generate multiple profiles. |
+| `--overwrite` | `False` | No | Replace existing generated YAML files. |
 
 > [!Important]
 > To run an evaluation from a config, execute:
@@ -477,9 +498,10 @@ python -m src.eval_config configs/evaluation/generated/smoke/<model_key>/<model_
 
 ##### CLI reference
 
-| Argument | Default | Description |
-| --- | --- | --- |
-| `config_path` | Required | Generated lm-evaluation-harness config YAML file to run. |
+| Argument | Default | Mandatory | Description |
+| --- | --- | --- | --- |
+| `config_path` | --- | Yes | Generated lm-evaluation-harness config YAML file to run. |
+| `--resume` | Not enabled | No | Reuse completed tasks from a matching prior run. Without this flag, start fresh. |
 
 > [!Important]
 > Alternatively, a full profile can be executed:
@@ -504,17 +526,30 @@ python -m src.eval_profile experiments --model <model_key> --exclude '<model_key
 
 ##### CLI reference
 
-| Argument | Default | Description |
-| --- | --- | --- |
-| `profile` | `experiments` | Generated evaluation profile to run. |
-| `--model` | `None` | Model key to run inside the generated profile, for example `gemma4_12b`. |
-| `--exclude` | `None` | Config filename, stem, path, or glob pattern to skip. Repeat for multiple exclusions. |
+| Argument | Default | Mandatory | Description |
+| --- | --- | --- | --- |
+| `profile` | `experiments` | No | Generated evaluation profile to run. |
+| `--model` | `None` | No | Model key to run inside the generated profile, for example `gemma4_12b`. |
+| `--exclude` | `None` | No | Config filename, stem, path, or glob pattern to skip. Repeat for multiple exclusions. |
+| `--resume` | Not enabled | No | Resume completed tasks from matching results. Without this flag, start fresh. |
 
 > [!Important]
 > To evaluate a model against a specific benchmark, execute:
 
 ```bash
 python -m src.eval_benchmark --model <model_key> --benchmark <benchmark_name>
+```
+
+Repeat `--model` to run the same benchmark for several models in one invocation:
+
+```bash
+python -m src.eval_benchmark --model gemma3_4b --model gemma4_2b --model gemma4_12b --benchmark mgsm
+```
+
+Omit `--model` to run it for every model registered in `configs/evaluation`:
+
+```bash
+python -m src.eval_benchmark --benchmark mgsm
 ```
 
 For the `Flores+` benchkmark both the source and target languages should be specified
@@ -525,14 +560,14 @@ python -m src.eval_benchmark --model <model_key> --benchmark flores --source_lan
 
 ##### CLI reference
 
-| Argument | Default | Description |
-| --- | --- | --- |
-| `--model` | `None` | Model key to be evaluated, for example `gemma4_4b`. |
-| `--benchmark` | `None` | Benchmark name to be scored. Accepted values: `mmlu`, `belele`, `multiwikiqa`, `flores`, `mgsm`, `piqa`, `arceasy`, `arcchallenge`, `hellaswag`, `xstorycloze`, `gpqa`, `wnli`, `copa`, `truthfulqa`.|
-| `--language` | `None` | Optional language of the benchmark to be scored. Accepted values: `spanish`, `english`, `guarani`.|
-| `--cpt-method` | `None` | Optional CPT method to be evaluated. Accepted values: `base`, `full`, `lora`. If this parameters is omitted `base` and all `full` and `LoRA` CPT variants are evaluated.|
-| `--lora-rank` | `None` | LoRA rank to be evaluated. Accepted values: `64`, `128`, `256`, `512`. |
-| `--dataset-configuration` | `None` | Optional dataset configuration to be evaluated. Accepted values: `c1`, `c2`, `c3`, `c4`, `c5`, `c6`, `c7`, `c8`. If this parameter is omitted all dataset configuration variants are evaluated. | 
+| Argument | Default | Mandatory | Description |
+| --- | --- | --- | --- |
+| `--model` | All registered models; repeatable | No | Model key to evaluate, for example `gemma4_4b`. Repeat to select multiple models; omit to run all registered models. |
+| `--benchmark` | --- | Yes | Benchmark name to be scored. Accepted values: `mmlu`, `belele`, `multiwikiqa`, `flores`, `mgsm`, `piqa`, `include`, `arceasy`, `arcchallenge`, `hellaswag`, `xstorycloze`, `gpqa`, `wnli`, `copa`, `truthfulqa`. |
+| `--language` | `None` | No | Optional language of the benchmark to be scored. Accepted values: `spanish`, `english`, `guarani`. |
+| `--cpt-method` | `None` | No | Optional CPT method to be evaluated. Accepted values: `base`, `full`, `lora`. If this parameters is omitted `base` and all `full` and `LoRA` CPT variants are evaluated. |
+| `--lora-rank` | `None` | No | LoRA rank to be evaluated. Accepted values: `64`, `128`, `256`, `512`. |
+| `--dataset-configuration` | `None` | No | Optional dataset configuration to be evaluated. Accepted values: `c1`, `c2`, `c3`, `c4`, `c5`, `c6`, `c7`, `c8`. If this parameter is omitted all dataset configuration variants are evaluated. |
 
 > [!Note]
 > Check [configs/evaluation/README.md](configs/evaluation/README.md) for instructions 
@@ -578,19 +613,27 @@ instance counts, fallback metrics, BBH subtasks, and standard errors as standalo
 metrics. The score-by-benchmark Markdown report includes signed differences from
 the matching base model.
 
+All evaluation reports use the same variant labels. Base checkpoints are labeled
+`<Model> Base`. When the trained variants share a CPT method and dataset
+configuration (including LoRA rank, when applicable), their labels are just the
+model names. Markdown reports include a shared setup note, and the CSV records it
+in a companion `.csv.metadata.md` file. When setups differ, each trained label
+includes the method and dataset configuration, for example `Gemma4 4B Full CPT C1`.
+
 ##### CLI reference
 
-| Argument | Default | Description |
-| --- | --- | --- |
-| `--model` | Required | Model key to analyze. Repeat the option to analyze multiple models. |
-| `--evaluation-root` | `outputs/evaluation` | Root directory containing evaluation outputs. |
-| `--profile` | All profiles | Evaluation profile to include. Repeat the option to include multiple profiles. |
-| `--cpt-method` | `full_lora` | CPT methods to include: `full`, `lora`, or `full_lora`. Base model rows remain available for comparison. |
-| `--output-dir` | `results` | Parent directory for model-specific analysis report directories. |
-| `--benchmark-markdown-name` | Auto-generated | Benchmark-by-model markdown output filename. |
-| `--benchmark-language` | `all` | Benchmark language to include in the comparison table. Supported values: `all`, `en`, `es`, `gn`. |
-| `--perplexity-markdown-name` | Auto-generated | Perplexity-by-model markdown output filename. |
-| `--language-average-markdown-name` | Auto-generated | Language-average benchmark markdown output filename. |
+| Argument | Default | Mandatory | Description |
+| --- | --- | --- | --- |
+| `--model` | --- | Yes | Model key to analyze. Repeat the option to analyze multiple models. |
+| `--evaluation-root` | `outputs/evaluation` | No | Root directory containing evaluation outputs. |
+| `--profile` | All profiles | No | Evaluation profile to include. Repeat the option to include multiple profiles. |
+| `--cpt-method` | `full_lora` | No | CPT methods to include: `full`, `lora`, or `full_lora`. Base model rows remain available for comparison. |
+| `--exclude-base` | Off | No | Report only trained variants. Omits base models and all gain columns or rows, while retaining scores and confidence intervals. |
+| `--output-dir` | `results` | No | Parent directory for model-specific analysis report directories. |
+| `--benchmark-markdown-name` | Auto-generated | No | Benchmark-by-model markdown output filename. |
+| `--benchmark-language` | `all` | No | Benchmark language to include in the comparison table. Supported values: `all`, `en`, `es`, `gn`. |
+| `--perplexity-markdown-name` | Auto-generated | No | Perplexity-by-model markdown output filename. |
+| `--language-average-markdown-name` | Auto-generated | No | Language-average benchmark markdown output filename. |
 
 ## License
 

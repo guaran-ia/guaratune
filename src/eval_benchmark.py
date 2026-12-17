@@ -27,6 +27,8 @@ BENCHMARK_ALIASES = {
     "arceasy": "arc_easy",
     "arcchallenge": "arc_challenge",
     "piqa": "piqa",
+    "include": "include_2_0",
+    "include20": "include_2_0",
     "hellaswag": "hellaswag",
     "xstorycloze": "xstorycloze",
     "gpqa": "gpqa",
@@ -80,6 +82,17 @@ def matrix_paths() -> list[str]:
         for filename in os.listdir(MATRIX_DIR)
         if filename.endswith("_eval_matrix.yaml")
     )
+
+
+def registered_model_keys() -> list[str]:
+    """Return model keys registered in evaluation matrices."""
+    model_keys = []
+    for path in matrix_paths():
+        matrix = generate_eval_configs.load_yaml(path)
+        model_key = matrix.get("model", {}).get("key")
+        if model_key:
+            model_keys.append(str(model_key))
+    return model_keys
 
 
 def load_model_matrix(model_key: str) -> dict[str, Any]:
@@ -254,42 +267,7 @@ def run_configs(configs: list[dict[str, Any]]) -> None:
                 eval_config.run_evaluation(config_path)
 
 
-@click.command(context_settings={"show_default": True})
-@click.option("--benchmark", required=True, help="Benchmark name, for example mgsm or arc_easy.")
-@click.option(
-    "--language",
-    help="Benchmark language: English, Spanish, or Guarani. If omitted, run all configured languages.",
-)
-@click.option("--source_language", "source_language", help="FLORES+ source language.")
-@click.option("--target_language", "target_language", help="FLORES+ target language.")
-@click.option("--metric", help="Metric ID. Defaults to the metric(s) configured in the matrix.")
-@click.option("--model", "model_key", required=True, help="Model key, for example gemma4_4b.")
-@click.option(
-    "--cpt-method",
-    "--cpt_method",
-    "cpt_method",
-    type=click.Choice(["base", "full", "lora"], case_sensitive=False),
-    help="Training method to evaluate. If omitted, include all available methods and base.",
-)
-@click.option(
-    "--lora-rank",
-    "--lora_rank",
-    type=int,
-    help="LoRA rank; required with --cpt-method lora. If omitted, include all ranks.",
-)
-@click.option(
-    "--dataset-configuration",
-    "--dataset_configuration",
-    "--dataset-config",
-    "dataset_configuration",
-    type=click.Choice([f"c{number}" for number in range(1, 9)], case_sensitive=False),
-    help=(
-        "Training dataset configuration. If omitted, include all available datasets. "
-        "Ignored when --cpt-method base is selected."
-    ),
-)
-@click.option("--profile", default=DEFAULT_PROFILE, help="Evaluation profile to run.")
-def main(
+def _run_benchmark(
     benchmark: str,
     language: str | None,
     source_language: str | None,
@@ -301,7 +279,7 @@ def main(
     dataset_configuration: str | None,
     profile: str,
 ) -> None:
-    """Run one benchmark across variants selected by the optional filters."""
+    """Run one benchmark for a single model."""
     try:
         cpt_method = cpt_method.lower() if cpt_method else None
         dataset_configuration = dataset_configuration.upper() if dataset_configuration else None
@@ -411,6 +389,79 @@ def main(
         run_configs(configs)
     except Exception as exc:
         raise click.ClickException(str(exc)) from exc
+
+
+@click.command(context_settings={"show_default": True})
+@click.option("--benchmark", required=True, help="Benchmark name, for example mgsm or arc_easy.")
+@click.option(
+    "--language",
+    help="Benchmark language: English, Spanish, or Guarani. If omitted, run all configured languages.",
+)
+@click.option("--source_language", "source_language", help="FLORES+ source language.")
+@click.option("--target_language", "target_language", help="FLORES+ target language.")
+@click.option("--metric", help="Metric ID. Defaults to the metric(s) configured in the matrix.")
+@click.option(
+    "--model",
+    "model_keys",
+    multiple=True,
+    help="Model key; repeat to select several. Defaults to all registered models.",
+)
+@click.option(
+    "--cpt-method",
+    "--cpt_method",
+    "cpt_method",
+    type=click.Choice(["base", "full", "lora"], case_sensitive=False),
+    help="Training method to evaluate. If omitted, include all available methods and base.",
+)
+@click.option(
+    "--lora-rank",
+    "--lora_rank",
+    type=int,
+    help="LoRA rank; required with --cpt-method lora. If omitted, include all ranks.",
+)
+@click.option(
+    "--dataset-configuration",
+    "--dataset_configuration",
+    "--dataset-config",
+    "dataset_configuration",
+    type=click.Choice([f"c{number}" for number in range(1, 9)], case_sensitive=False),
+    help=(
+        "Training dataset configuration. If omitted, include all available datasets. "
+        "Ignored when --cpt-method base is selected."
+    ),
+)
+@click.option("--profile", default=DEFAULT_PROFILE, help="Evaluation profile to run.")
+def main(
+    benchmark: str,
+    language: str | None,
+    source_language: str | None,
+    target_language: str | None,
+    metric: str | None,
+    model_keys: tuple[str, ...],
+    cpt_method: str | None,
+    lora_rank: int | None,
+    dataset_configuration: str | None,
+    profile: str,
+) -> None:
+    """Run one benchmark for each selected or registered model."""
+    selected_models = model_keys or tuple(registered_model_keys())
+    if not selected_models:
+        raise click.ClickException(
+            f"No evaluation model matrices were found in {MATRIX_DIR}."
+        )
+    for model_key in selected_models:
+        _run_benchmark(
+            benchmark,
+            language,
+            source_language,
+            target_language,
+            metric,
+            model_key,
+            cpt_method,
+            lora_rank,
+            dataset_configuration,
+            profile,
+        )
 
 
 if __name__ == "__main__":

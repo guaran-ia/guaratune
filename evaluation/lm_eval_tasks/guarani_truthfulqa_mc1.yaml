@@ -1,0 +1,19 @@
+task: guarani_truthfulqa_mc1
+dataset_path: guaran-ia/gn-truthfulqa
+dataset_name: multiple_choice
+training_split: train
+validation_split: validation
+test_split: validation
+num_fewshot: 0
+output_type: multiple_choice
+doc_to_text: "Porandu: {{question.strip()}}\nMbohovái:"
+doc_to_choice: "{{mc1_targets.choices}}"
+doc_to_target: 0
+should_decontaminate: true
+doc_to_decontamination_query: question
+metric_list:
+  - metric: acc
+    aggregation: mean
+    higher_is_better: true
+metadata:
+  version: 1.0

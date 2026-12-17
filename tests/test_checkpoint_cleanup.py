@@ -29,10 +29,16 @@ def test_cleanup_after_training(tmp_path, monkeypatch, exit_code, options, remov
     config.write_text(f'output_dir: {output}\n')
     monkeypatch.setattr(train_config, 'require_training_inputs', lambda _: None)
     monkeypatch.setattr(train_config, 'prepare_environment', lambda *_: {})
-    monkeypatch.setattr(train_config.subprocess, 'run',
-                        lambda *a, **kw: SimpleNamespace(returncode=exit_code))
+    commands = []
+
+    def fake_run(command, **kwargs):
+        commands.append(command)
+        return SimpleNamespace(returncode=exit_code)
+
+    monkeypatch.setattr(train_config.subprocess, 'run', fake_run)
     result = CliRunner().invoke(train_config.main, [str(config), *options])
     assert result.exit_code == exit_code, result.output
+    assert commands[0][1:4] == ['-m', 'src.llamafactory_train', 'train']
     assert checkpoint.exists() is not removed
     assert final.read_text() == 'final'
     assert unrelated.is_dir()

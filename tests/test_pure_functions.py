@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import json
+import os
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from click.testing import CliRunner
 
-from src import analyze_eval_results, eval_benchmark, eval_config, eval_profile, generate_eval_configs, generate_train_configs
+from src import analyze_eval_results, eval_benchmark, eval_config, eval_profile, generate_eval_configs, generate_train_configs, llamafactory_train, prepare_data
 from src.train_config import parse_env_assignment
 
 
@@ -15,6 +18,416 @@ def test_train_run_name() -> None:
     assert generate_train_configs.run_name("gemma4_4b", "lora", "C1_kuatia", 64) == "gemma4_4b_lora_r64_C1_kuatia"
     with pytest.raises(ValueError, match="LoRA"):
         generate_train_configs.run_name("gemma4_4b", "lora", "C1_kuatia", None)
+
+
+def test_checkpoint_wrapper_resolves_layer_from_transformers5_partial() -> None:
+    class Layer:
+        pass
+
+    layer = Layer()
+
+    def forward(module: Layer, hidden_states: str) -> str:
+        return hidden_states
+
+    wrapped_forward = partial(forward, layer)
+
+    assert llamafactory_train.resolve_checkpoint_module(
+        wrapped_forward, Layer
+    ) is layer
+
+
+def test_gemma4_audio_attention_is_forced_to_eager(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from types import ModuleType
+
+    llamafactory = ModuleType("llamafactory")
+    model = ModuleType("llamafactory.model")
+    model_utils = ModuleType("llamafactory.model.model_utils")
+    attention = ModuleType("llamafactory.model.model_utils.attention")
+
+    def configure(config: object, model_args: object) -> None:
+        config._attn_implementation = "sdpa"  # type: ignore[attr-defined]
+
+    attention.configure_attn_implementation = configure  # type: ignore[attr-defined]
+    llamafactory.model = model  # type: ignore[attr-defined]
+    model.model_utils = model_utils  # type: ignore[attr-defined]
+    model_utils.attention = attention  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "llamafactory", llamafactory)
+    monkeypatch.setitem(sys.modules, "llamafactory.model", model)
+    monkeypatch.setitem(sys.modules, "llamafactory.model.model_utils", model_utils)
+    monkeypatch.setitem(
+        sys.modules, "llamafactory.model.model_utils.attention", attention
+    )
+
+    config = SimpleNamespace(
+        model_type="gemma4",
+        text_config=SimpleNamespace(),
+        audio_config=SimpleNamespace(),
+        vision_config=SimpleNamespace(),
+    )
+    llamafactory_train.patch_gemma4_attention_config()
+    attention.configure_attn_implementation(config, SimpleNamespace())
+
+    assert config.text_config._attn_implementation == "sdpa"
+    assert config.vision_config._attn_implementation == "sdpa"
+    assert config.audio_config._attn_implementation == "eager"
+
+
+def test_kuatia_config_uses_compiled_full_and_all_upstream_splits() -> None:
+    config = prepare_data.load_config("configs/data/gemma4_cpt.yaml")
+    spec = prepare_data.source_specs_from_config(config)["kuatia"]
+
+    assert spec.dataset == "guaran-ia/kuatia"
+    assert spec.config == "compiled_full"
+    assert spec.split == "all"
+    assert spec.revision == "main"
+    prepare_data.validate_kuatia_split_config(
+        prepare_data.load_config("data/kuatia_config.yaml")
+    )
+
+
+@pytest.mark.parametrize(
+    ("config_path", "english_dataset", "spanish_dataset"),
+    [
+        (
+            "configs/data/gemma3_cpt.yaml",
+            "guaran-ia/fineweb-edu-refined",
+            "guaran-ia/fineweb-edu-es-refined",
+        ),
+        (
+            "configs/data/gemma4_cpt.yaml",
+            "guaran-ia/fineweb-edu-refined",
+            "guaran-ia/fineweb-edu-es-refined",
+        ),
+    ],
+)
+def test_cpt_configs_use_refined_fineweb_sources(
+    config_path: str, english_dataset: str, spanish_dataset: str
+) -> None:
+    sources = prepare_data.source_specs_from_config(
+        prepare_data.load_config(config_path)
+    )
+    assert sources["fineweb_edu_en"].dataset == english_dataset
+    assert sources["fineweb_edu_es"].dataset == spanish_dataset
+    assert sources["fineweb_edu_en"].revision == "main"
+    assert sources["fineweb_edu_es"].revision == "main"
+    assert sources["fineweb_edu_en"].text_column == "text_refined"
+    assert sources["fineweb_edu_es"].text_column == "text_refined"
+
+
+def test_measure_source_capacity_counts_docs_words_and_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeTokenizer:
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[str]:
+            return text.split()
+
+    rows = [{"text": "one two three"}, {"text": "four five"}, {"text": "  "}]
+    monkeypatch.setattr(prepare_data, "load_stream", lambda *args, **kwargs: rows)
+    spec = prepare_data.SourceSpec(
+        name="fineweb_edu_en",
+        dataset="guaran-ia/fineweb-edu-refined",
+        config=None,
+        split="train",
+        text_column="text",
+        id_column="id",
+        loader="datasets",
+        revision="main",
+    )
+
+    capacity = prepare_data.measure_source_capacity(spec, FakeTokenizer())
+
+    assert capacity == {"documents": 2, "words": 5, "tokens": 5}
+
+
+def test_source_capacity_rejects_shortfall() -> None:
+    capacity = {"documents": 50_000, "words": 5_000_000, "tokens": 9_000_000}
+    prepare_data.validate_source_capacity("fineweb_edu_en", 8_000_000, capacity)
+    with pytest.raises(RuntimeError, match="10,000,000 tokens are required"):
+        prepare_data.validate_source_capacity("fineweb_edu_en", 10_000_000, capacity)
+
+
+def test_source_capacity_preflight_sums_train_and_validation_quotas(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    measured = []
+
+    def fake_measure(spec: prepare_data.SourceSpec, tokenizer: object) -> dict[str, int]:
+        measured.append(spec.name)
+        return {"documents": 50_000, "words": 4_000_000, "tokens": 120}
+
+    monkeypatch.setattr(prepare_data, "measure_source_capacity", fake_measure)
+    config = {
+        "sources": {
+            "fineweb_edu_en": {
+                "dataset": "guaran-ia/fineweb-edu-refined",
+                "split": "train",
+                "requested_revision": "main",
+                "loader": "datasets",
+            }
+        }
+    }
+    specs = {
+        "fineweb_edu_en": [
+            {"split": "train", "requested_tokens": 100},
+            {"split": "validation", "requested_tokens": 20},
+        ]
+    }
+
+    prepare_data.preflight_manifest_source_capacities(config, specs, object())
+
+    assert measured == ["fineweb_edu_en"]
+
+    monkeypatch.setattr(
+        prepare_data,
+        "measure_source_capacity",
+        lambda *args, **kwargs: {
+            "documents": 50_000,
+            "words": 4_000_000,
+            "tokens": 119,
+        },
+    )
+    with pytest.raises(RuntimeError, match="120 tokens are required"):
+        prepare_data.preflight_manifest_source_capacities(config, specs, object())
+
+
+def test_manifest_config_resolves_unpinned_source_revision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected_sha = "a" * 40
+
+    class FakeHfApi:
+        def dataset_info(self, dataset: str, revision: str | None = None) -> SimpleNamespace:
+            assert dataset == "guaran-ia/kuatia"
+            assert revision == "main"
+            return SimpleNamespace(sha=expected_sha)
+
+    monkeypatch.setattr(prepare_data, "HfApi", FakeHfApi)
+    config = {
+        "sources": {
+            "kuatia": {
+                "dataset": "guaran-ia/kuatia",
+                "requested_revision": "main",
+                "commit_id": None,
+            }
+        }
+    }
+
+    resolved = prepare_data.resolve_manifest_config_source_revisions(config)
+
+    assert resolved["sources"]["kuatia"]["commit_id"] == expected_sha
+    assert config["sources"]["kuatia"]["commit_id"] is None
+    assert prepare_data.source_lock_from_manifest_config(resolved)["kuatia"][
+        "resolved_revision"
+    ] == expected_sha
+
+
+def test_load_stream_flattens_all_upstream_splits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = []
+    datasets = {
+        "validation": [{"id": "v1"}],
+        "train": [{"id": "t1"}],
+        "test": [{"id": "x1"}],
+        "instruct": [{"id": "i1"}],
+    }
+
+    def fake_load_dataset(dataset: str, **kwargs: object) -> dict[str, list[dict[str, str]]]:
+        calls.append((dataset, kwargs))
+        return datasets
+
+    monkeypatch.setattr(prepare_data, "load_dataset", fake_load_dataset)
+    spec = prepare_data.SourceSpec(
+        name="kuatia",
+        dataset="guaran-ia/kuatia",
+        config="compiled_full",
+        split="all",
+        text_column="text",
+        id_column="id",
+        loader="datasets",
+        revision="deadbeef",
+    )
+
+    rows = list(prepare_data.load_stream(spec, shuffle=False, seed=0, buffer_size=1))
+
+    assert calls == [("guaran-ia/kuatia", {
+        "streaming": True,
+        "token": True,
+        "name": "compiled_full",
+        "revision": "deadbeef",
+    })]
+    assert [(row["id"], row["_upstream_split"]) for row in rows] == [
+        ("i1", "instruct"),
+        ("x1", "test"),
+        ("t1", "train"),
+        ("v1", "validation"),
+    ]
+
+
+def test_load_stream_explains_gated_dataset_authentication(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_load_dataset(dataset: str, **kwargs: object) -> object:
+        raise RuntimeError(
+            f"Dataset '{dataset}' is a gated dataset on the Hub. You must be authenticated."
+        )
+
+    monkeypatch.setattr(prepare_data, "load_dataset", fake_load_dataset)
+    monkeypatch.setattr(
+        prepare_data,
+        "huggingface_auth_status",
+        lambda: "the process token belongs to Hugging Face user 'authorized-user'",
+    )
+    spec = prepare_data.SourceSpec(
+        name="kuatia",
+        dataset="guaran-ia/kuatia",
+        config="compiled_full",
+        split="all",
+        text_column="text",
+        id_column="id",
+        loader="datasets",
+        revision="deadbeef",
+    )
+
+    with pytest.raises(RuntimeError, match="same Hugging Face account") as error:
+        prepare_data.load_stream(spec, shuffle=False, seed=0, buffer_size=1)
+    assert "authorized-user" in str(error.value)
+    assert "gated dataset on the Hub" in str(error.value)
+
+
+def test_prepare_data_loads_hf_token_from_env_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token_file = tmp_path / ".env"
+    token_file.write_text("HF_TOKEN=hf-test-token\n", encoding="utf-8")
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.delenv("HF_ACCESS_TOKEN", raising=False)
+
+    prepare_data.load_huggingface_environment(str(token_file))
+
+    assert os.environ["HF_TOKEN"] == "hf-test-token"
+
+
+def test_kuatia_component_records_nature_source_and_upstream_split(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FakeTokenizer:
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[str]:
+            return text.split()
+
+    rows = [
+        {
+            "id": "same-id",
+            "text": "natural words",
+            "corpus": "",
+            "corpus_id": "ancora",
+            "nature": "natural",
+            "_upstream_split": "train",
+        },
+        {
+            "id": "same-id",
+            "text": "synthetic words",
+            "corpus": "Ancora",
+            "nature": "synthetic",
+            "_upstream_split": "validation",
+        },
+    ]
+    monkeypatch.setattr(prepare_data, "load_stream", lambda *args, **kwargs: rows)
+    spec = prepare_data.SourceSpec(
+        name="kuatia",
+        dataset="guaran-ia/kuatia",
+        config="compiled_full",
+        split="all",
+        text_column="text",
+        id_column="id",
+        loader="datasets",
+        revision="deadbeef",
+    )
+    component = tmp_path / "kuatia.jsonl"
+    selection = tmp_path / "kuatia.selection.jsonl"
+
+    stats = prepare_data.write_kuatia_component(
+        "kuatia",
+        spec,
+        FakeTokenizer(),
+        str(component),
+        str(selection),
+        max_docs=None,
+        corpus_id_by_name={"Ancora": "ancora", "ancora": "ancora"},
+        local_split_by_corpus_id={"ancora": "train"},
+    )
+
+    entries = [json.loads(line) for line in selection.read_text().splitlines()]
+    assert stats.documents == 2
+    assert [entry["nature"] for entry in entries] == ["natural", "synthetic"]
+    assert [entry["corpus_id"] for entry in entries] == ["ancora", "ancora"]
+    assert entries[0]["corpus"] == "ancora"
+    assert [entry["local_split"] for entry in entries] == ["train", "train"]
+    assert [entry["upstream_split"] for entry in entries] == [
+        "train",
+        "validation",
+    ]
+    assert [entry["id"] for entry in entries] == [
+        "kuatia:train:same-id",
+        "kuatia:validation:same-id",
+    ]
+
+
+def test_kuatia_corpus_can_be_inferred_from_row_id_prefix() -> None:
+    assert prepare_data.kuatia_corpus_from_row_id(
+        "guarania-scraped_0",
+        {"Scraped": "guarania-scraped", "guarania-scraped": "guarania-scraped"},
+    ) == "guarania-scraped"
+    assert prepare_data.kuatia_corpus_from_row_id(
+        "unknown_0", {"Scraped": "guarania-scraped"}
+    ) is None
+
+
+def test_kuatia_manifest_record_filter_uses_local_corpus_and_nature(
+    tmp_path: Path,
+) -> None:
+    selection_dir = tmp_path / "selections"
+    selection_dir.mkdir()
+    selection_path = selection_dir / "kuatia.selection.jsonl"
+    component_path = tmp_path / "train" / "components" / "kuatia.jsonl"
+    component_path.parent.mkdir(parents=True)
+    records = [
+        ({"id": "a-natural", "text": "natural"}, "train_a", "natural"),
+        ({"id": "a-synthetic", "text": "synthetic"}, "train_a", "synthetic"),
+        ({"id": "b-natural", "text": "validation"}, "validation_b", "natural"),
+    ]
+    component_path.write_text(
+        "".join(json.dumps(record) + "\n" for record, _, _ in records)
+    )
+    selection_path.write_text(
+        "".join(
+            json.dumps(
+                {
+                    "id": record["id"],
+                    "corpus_id": corpus_id,
+                    "nature": nature,
+                    "tokens": 1,
+                }
+            )
+            + "\n"
+            for record, corpus_id, nature in records
+        )
+    )
+
+    from io import StringIO
+
+    output = StringIO()
+    documents, tokens = prepare_data.write_kuatia_manifest_records(
+        output,
+        output_dir=str(tmp_path),
+        source_config={"selection_path": str(selection_path)},
+        allowed_corpus_ids={"train_a"},
+        include_synthetic=False,
+    )
+
+    assert (documents, tokens) == (1, 1)
+    assert json.loads(output.getvalue()) == {"id": "a-natural", "text": "natural"}
 
 
 def test_eval_variant_name() -> None:
@@ -75,6 +488,117 @@ def test_eval_config_skips_missing_local_json_task(tmp_path: Path, monkeypatch: 
     ]
 
 
+@pytest.mark.parametrize(
+    ("task_name", "dataset_id", "data_files", "test_split"),
+    [
+        (
+            "guarani_mgsm_direct",
+            "guaran-ia/gn-mgsm",
+            {"train": "mgsm-train.jsonl", "test": "mgsm-test.jsonl"},
+            "test",
+        ),
+        (
+            "guarani_global_mmlu_lite",
+            "guaran-ia/gn-global-mmlu-lite",
+            {"dev": "mmlu-dev.jsonl", "test": "mmlu-test.jsonl"},
+            "test",
+        ),
+        (
+            "guarani_wnli",
+            "guaran-ia/gn-wnli",
+            {"train": "wnli-train.jsonl", "dev": "wnli-dev.jsonl"},
+            "dev",
+        ),
+    ],
+)
+def test_eval_config_uses_hugging_face_fallback_for_missing_guarani_data(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    task_name: str,
+    dataset_id: str,
+    data_files: dict[str, str],
+    test_split: str,
+) -> None:
+    include_path = tmp_path / "tasks"
+    include_path.mkdir()
+    data_file_lines = "\n".join(
+        f"    {split}: {path}" for split, path in data_files.items()
+    )
+    (include_path / f"{task_name}.yaml").write_text(
+        f"task: {task_name}\ndataset_path: json\ndataset_kwargs:\n"
+        f"  data_files:\n{data_file_lines}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    available, skipped = eval_config.available_tasks(
+        {"include_path": str(include_path), "tasks": [task_name]}
+    )
+    assert available == [task_name]
+    assert skipped == []
+
+    class FakeTask:
+        def __init__(self) -> None:
+            self.config = {
+                "doc_to_text": "{{question}}",
+                "process_docs": "existing processor",
+            }
+            self.fewshot_cfg = SimpleNamespace(split=None)
+
+        def set_config(self, key: str, value: object) -> None:
+            self.config[key] = value
+
+    task = FakeTask()
+    load_specs: list[str | dict[str, object]] = []
+
+    class FakeFactory:
+        def build(
+            self,
+            entry: dict[str, object],
+            *,
+            overrides: dict[str, object],
+            registry: dict[str, object],
+        ) -> FakeTask:
+            load_specs.append(overrides)
+            task.config.update(
+                {key: value for key, value in overrides.items() if key != "task"}
+            )
+            task.DATASET_PATH = str(overrides["dataset_path"])
+            task.DATASET_NAME = overrides["dataset_name"]
+            return task
+
+    class FakeTaskManager:
+        task_index = {task_name: {"task": task_name}}
+        _factory = FakeFactory()
+
+        def load(self, spec: str | FakeTask) -> dict[str, dict[str, FakeTask]]:
+            if isinstance(spec, FakeTask):
+                return {"tasks": {task_name: spec}}
+            return {"tasks": {spec: task}}
+
+    resolved = eval_config.resolve_task_specs_for_evaluation(
+        [task_name], None, FakeTaskManager(), include_path=include_path
+    )
+    assert resolved == [task]
+    assert task.config["dataset_path"] == dataset_id
+    assert task.config["dataset_name"] is None
+    assert task.config["dataset_kwargs"] == {}
+    assert task.config["test_split"] == test_split
+    assert task.config["doc_to_text"] == "{{question}}"
+    assert task.config["process_docs"] == "existing processor"
+    assert task.DATASET_PATH == dataset_id
+    assert task.DATASET_NAME is None
+    assert load_specs == [
+        {
+            "task": task_name,
+            "dataset_path": dataset_id,
+            "dataset_name": None,
+            "dataset_kwargs": {},
+            "test_split": test_split,
+        }
+    ]
+
+
 def test_parse_env_assignment() -> None:
     assert parse_env_assignment("") is None
     assert parse_env_assignment("# comment") is None
@@ -102,6 +626,177 @@ def test_parse_variant() -> None:
         "corpus": "C1_kuatia",
         "lora_rank": 64,
     }
+
+
+def test_benchmark_labels_keep_lora_rank_for_same_corpus() -> None:
+    variants = [
+        {
+            "model_key": "gemma4_4b",
+            "variant": "full_C7_kuatia_es10_en10",
+            "training_method": "full",
+            "corpus": "C7_kuatia_es10_en10",
+            "lora_rank": None,
+            "guarani_wnli_acc": 0.45,
+        },
+        *[
+            {
+                "model_key": "gemma4_4b",
+                "variant": f"lora_r{rank}_C7_kuatia_es10_en10",
+                "training_method": "lora",
+                "corpus": "C7_kuatia_es10_en10",
+                "lora_rank": rank,
+                "guarani_wnli_acc": score,
+            }
+            for rank, score in ((64, 0.408), (128, 0.41), (256, 0.42), (512, 0.44))
+        ],
+    ]
+
+    expected_labels = [
+        "Gemma4 4B Full CPT C7",
+        "Gemma4 4B LoRA r64 C7",
+        "Gemma4 4B LoRA r128 C7",
+        "Gemma4 4B LoRA r256 C7",
+        "Gemma4 4B LoRA r512 C7",
+    ]
+    assert analyze_eval_results.benchmark_model_labels(variants) == expected_labels
+
+    rows, columns = analyze_eval_results.benchmark_table(variants, "gn", {})
+    assert columns == [
+        "benchmark",
+        *[
+            column
+            for label in expected_labels
+            for column in (label, f"Gain {label}")
+        ],
+    ]
+    wnli_row = next(row for row in rows if row["benchmark"] == "WNLI GN (acc)")
+    assert [wnli_row[label] for label in expected_labels] == [
+        45.0,
+        40.8,
+        41.0,
+        42.0,
+        44.0,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("second_variant", "trained_labels", "shared"),
+    [
+        ("lora_r256_C7_kuatia_es10_en10", ("Gemma3 4B", "Gemma4 2B"), True),
+        ("full_C7_kuatia_es10_en10", ("Gemma3 4B LoRA r256 C7", "Gemma4 2B Full CPT C7"), False),
+        ("lora_r256_C1_kuatia", ("Gemma3 4B LoRA r256 C7", "Gemma4 2B LoRA r256 C1"), False),
+        ("lora_r64_C7_kuatia_es10_en10", ("Gemma3 4B LoRA r256 C7", "Gemma4 2B LoRA r64 C7"), False),
+    ],
+)
+def test_combined_cli_uses_the_same_labels_in_every_report(
+    tmp_path: Path, second_variant: str, trained_labels: tuple[str, str], shared: bool
+) -> None:
+    models = ("gemma3_4b", "gemma4_2b")
+    evaluation_root = tmp_path / "evaluation"
+    for model, variant, base in zip(
+        models, ("lora_r256_C7_kuatia_es10_en10", second_variant), (0.3, 0.4)
+    ):
+        for run, score in (("base", base), (variant, 0.6)):
+            path = evaluation_root / "experiments" / model / run / "guarani_benchmarks"
+            path.mkdir(parents=True)
+            (path / "results.json").write_text(json.dumps({
+                "results": {"guarani_wnli": {"acc,none": score}},
+            }), encoding="utf-8")
+
+    note = "Trained variants use LoRA r256 with dataset configuration C7:"
+    for language, order in (("all", models), ("gn", models[::-1])):
+        output = tmp_path / language
+        result = CliRunner().invoke(analyze_eval_results.main, [
+            "--model", order[0], "--model", order[1],
+            "--evaluation-root", str(evaluation_root),
+            "--output-dir", str(output), "--benchmark-language", language,
+        ])
+        assert result.exit_code == 0, (result.output, result.exception)
+        reports = list(output.glob("*/*.md"))
+        tables = [path for path in reports if not path.name.endswith(".metadata.md")]
+        assert len(tables) == 4
+        for path in tables:
+            report = path.read_text(encoding="utf-8")
+            for label in ("Gemma3 4B Base", "Gemma4 2B Base", *trained_labels):
+                assert f"| {label} |" in report
+            assert (note in report) == shared
+        benchmark = next(path for path in tables if "score_by_benchmark" in path.name)
+        report = benchmark.read_text(encoding="utf-8")
+        for label in trained_labels:
+            assert f"| Gain {label} |" in report
+        assert "+30.00" in report and "+20.00" in report
+        csv_path, = output.glob("*/*.csv")
+        csv_lines = csv_path.read_text(encoding="utf-8").splitlines()
+        for label in trained_labels:
+            assert any(f",{label},CI {label}," in f"{line}," for line in csv_lines)
+        metadata = list(output.glob("*/*.csv.metadata.md"))
+        assert bool(metadata) == shared
+        if shared:
+            assert note in metadata[0].read_text(encoding="utf-8")
+
+    trained_only = tmp_path / "trained-only"
+    result = CliRunner().invoke(analyze_eval_results.main, [
+        "--model", models[0], "--model", models[1],
+        "--evaluation-root", str(evaluation_root),
+        "--output-dir", str(trained_only), "--exclude-base",
+    ])
+    assert result.exit_code == 0, (result.output, result.exception)
+    tables = [
+        path for path in trained_only.glob("*/*.md")
+        if not path.name.endswith(".metadata.md")
+    ]
+    assert len(tables) == 4
+    for path in tables:
+        report = path.read_text(encoding="utf-8")
+        assert " Base" not in report
+        assert "Gain" not in report
+        for label in trained_labels:
+            assert f"| {label} |" in report
+    csv_path, = trained_only.glob("*/*.csv")
+    csv_report = csv_path.read_text(encoding="utf-8")
+    assert " Base" not in csv_report
+    assert "gain" not in csv_report.lower()
+    assert "0.600" in csv_report
+
+
+def test_exclude_base_rejects_base_only_results(tmp_path: Path) -> None:
+    path = tmp_path / "experiments" / "gemma4_2b" / "base" / "guarani_benchmarks"
+    path.mkdir(parents=True)
+    (path / "results.json").write_text(
+        json.dumps({"results": {"guarani_wnli": {"acc,none": 0.4}}}),
+        encoding="utf-8",
+    )
+    output = tmp_path / "reports"
+    result = CliRunner().invoke(analyze_eval_results.main, [
+        "--model", "gemma4_2b", "--evaluation-root", str(tmp_path),
+        "--output-dir", str(output), "--exclude-base",
+    ])
+    assert result.exit_code == 1
+    assert "No trained evaluation results remain" in result.output
+    assert not output.exists()
+
+
+def test_merge_rows_sorts_lora_ranks_numerically() -> None:
+    rows = [
+        {
+            "model_key": "gemma4_4b",
+            "variant": f"lora_r{rank}_C7_kuatia_es10_en10",
+            "training_method": "lora",
+            "corpus": "C7_kuatia_es10_en10",
+            "lora_rank": rank,
+        }
+        for rank in (512, 64, 256, 128)
+    ]
+
+    merged = analyze_eval_results.merge_rows(rows)
+
+    assert [row["lora_rank"] for row in merged] == [64, 128, 256, 512]
+    assert analyze_eval_results.benchmark_model_labels(merged) == [
+        "Gemma4 4B LoRA r64 C7",
+        "Gemma4 4B LoRA r128 C7",
+        "Gemma4 4B LoRA r256 C7",
+        "Gemma4 4B LoRA r512 C7",
+    ]
 
 
 def test_skipped_tasks_are_persisted_and_mark_analysis_incomplete(tmp_path: Path) -> None:
@@ -213,8 +908,146 @@ def test_write_results_merges_partial_runs_and_replaces_rerun_task(tmp_path: Pat
     }
     assert persisted["configs"].keys() == {"arc_easy", "copa"}
     assert persisted["n-samples"]["copa"]["effective"] == 50
-    assert persisted["guarania_evaluation"]["task_runs"]["arc_easy"]["completed_at"] >= first_timestamp
+    assert (
+        persisted["guarania_evaluation"]["task_runs"]["arc_easy"]["completed_at"]
+        >= first_timestamp
+    )
     assert samples == {"copa": [{"sample": 2}]}
+
+
+def test_evaluation_resumes_after_failed_task_in_configured_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_names = [
+        "guarani_global_mmlu_lite",
+        "english_global_mmlu_lite",
+        "spanish_global_mmlu_lite",
+    ]
+    config = {
+        "model": "hf",
+        "model_args": {"pretrained": "model/path"},
+        "tasks": task_names,
+        "output_path": str(tmp_path / "results"),
+        "seed": 7,
+    }
+    monkeypatch.setattr(eval_config, "TaskManager", lambda **kwargs: object())
+    monkeypatch.setattr(eval_config, "available_tasks", lambda _: (task_names, []))
+    monkeypatch.setattr(
+        eval_config,
+        "resolve_task_specs_for_evaluation",
+        lambda names, *_args, **_kwargs: names,
+    )
+    model_instances = []
+    monkeypatch.setattr(
+        eval_config,
+        "create_lm_instance",
+        lambda _: model_instances.append(object()) or model_instances[-1],
+    )
+    calls = []
+    fail_english = True
+
+    def fake_evaluate(*, model, tasks, **kwargs):
+        nonlocal fail_english
+        task_name = tasks[0]
+        calls.append((task_name, model))
+        if task_name == "english_global_mmlu_lite" and fail_english:
+            fail_english = False
+            raise RuntimeError("temporary failure")
+        return {"results": {task_name: {"acc,none": 0.5}}, "groups": {}}
+
+    monkeypatch.setattr(
+        eval_config, "lm_eval", SimpleNamespace(simple_evaluate=fake_evaluate)
+    )
+
+    with pytest.raises(RuntimeError, match="temporary failure"):
+        eval_config.do_run_evaluation(config)
+
+    result_path = Path(config["output_path"]) / "results.json"
+    interrupted = json.loads(result_path.read_text(encoding="utf-8"))
+    states = interrupted["guarania_evaluation"]["task_runs"]
+    assert states[task_names[0]]["status"] == "complete"
+    assert states[task_names[1]]["status"] == "failed"
+    assert states[task_names[2]]["status"] == "pending"
+    assert [name for name, _ in calls] == task_names[:2]
+
+    eval_config.do_run_evaluation(config, resume=True)
+    completed = json.loads(result_path.read_text(encoding="utf-8"))
+    assert [name for name, _ in calls] == [
+        task_names[0], task_names[1], *task_names[1:]
+    ]
+    assert [name for name, _ in calls[2:]] == task_names[1:]
+    assert len(model_instances) == 2  # one model construction per invocation
+    assert calls[0][1] is calls[1][1]
+    assert calls[2][1] is calls[3][1]
+    assert completed["guarania_evaluation"]["status"] == "complete"
+    assert all(
+        completed["guarania_evaluation"]["task_runs"][name]["status"] == "complete"
+        for name in task_names
+    )
+    assert list(completed["results"]) == task_names
+
+
+def test_evaluation_defaults_to_fresh_run_and_resume_is_opt_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_names = ["guarani_global_mmlu_lite"]
+    config = {
+        "model": "hf",
+        "model_args": {"pretrained": "model/path"},
+        "tasks": task_names,
+        "output_path": str(tmp_path / "results"),
+        "seed": 7,
+    }
+    monkeypatch.setattr(eval_config, "TaskManager", lambda **kwargs: object())
+    monkeypatch.setattr(eval_config, "available_tasks", lambda _: (task_names, []))
+    monkeypatch.setattr(
+        eval_config, "resolve_task_specs_for_evaluation", lambda names, *_a, **_k: names
+    )
+    monkeypatch.setattr(eval_config, "create_lm_instance", lambda _: object())
+    calls = []
+    monkeypatch.setattr(
+        eval_config,
+        "lm_eval",
+        SimpleNamespace(
+            simple_evaluate=lambda *, tasks, **_kwargs: (
+                calls.append(tasks[0])
+                or {"results": {tasks[0]: {"acc,none": 0.6}}, "groups": {}}
+            )
+        ),
+    )
+
+    eval_config.do_run_evaluation(config)
+    eval_config.do_run_evaluation(config, resume=True)
+    eval_config.do_run_evaluation(config)
+    assert calls == [task_names[0], task_names[0]]
+
+
+def test_changed_evaluation_config_discards_stale_result_payload(tmp_path: Path) -> None:
+    output_path = tmp_path / "results"
+    tasks = ["arc_easy"]
+    original_config = {
+        "output_path": str(output_path),
+        "model": "hf",
+        "model_args": {"pretrained": "model/path"},
+        "tasks": tasks,
+        "limit": 10,
+    }
+    eval_config.write_results(
+        str(output_path),
+        {"results": {"arc_easy": {"acc,none": 0.4}}, "groups": {}},
+        executed_tasks=tasks,
+        skipped_tasks=[],
+        expected_tasks=tasks,
+        config_fingerprint=eval_config.evaluation_config_fingerprint(original_config),
+    )
+    changed_config = {**original_config, "limit": 20}
+
+    assert eval_config.prepare_resume_state(changed_config, tasks) == set()
+    persisted = json.loads((output_path / "results.json").read_text(encoding="utf-8"))
+    assert "results" not in persisted
+    assert persisted["guarania_evaluation"]["config_fingerprint"] == (
+        eval_config.evaluation_config_fingerprint(changed_config)
+    )
 
 
 def test_skipped_task_preserves_prior_success_and_updates_attempt_status(tmp_path: Path) -> None:
@@ -467,7 +1300,8 @@ def test_benchmark_table_matches_grouped_report_format(tmp_path: Path) -> None:
     assert "| Global MMLU Lite GN (acc) | **38.75 (36.30, 41.20)** | 32.50 (31.52, 33.48) | -6.25 |" in report
     assert "| Belebele GN (acc) | 43.00 | **46.67** | +3.67 |" in report
     assert "| Average | 26.34 | **27.98** | +1.64 |" in report
-    assert "| benchmark | base (-95% CI, +95% CI) | C1 (-95% CI, +95% CI) | Gain C1 |" in report
+    assert "| benchmark | Gemma4 4B Base | Gemma4 4B | Gain Gemma4 4B |" in report
+    assert "(-95% CI, +95% CI)" not in report
     assert "FLORES+ EN->GN (chrF++)" in report
     assert "FLORES+ EN->GN (BLEU)" not in report
     assert "Average of en benchmarks" not in report
@@ -476,15 +1310,16 @@ def test_benchmark_table_matches_grouped_report_format(tmp_path: Path) -> None:
     assert "Token totals are the number of tokens" in report
     assert "| Instances |" not in report
     assert "Gain columns show signed score-point differences" in report
+    assert "Values in parentheses are the lower and upper bounds of an approximate 95% confidence interval" in report
     mmlu_row = next(row for row in rows if row.get("benchmark") == "Global MMLU Lite GN (acc)")
-    assert mmlu_row["_standard_errors"] == {"base": 1.25, "C1": 0.5}
+    assert mmlu_row["_standard_errors"] == {"Gemma4 4B Base": 1.25, "Gemma4 4B": 0.5}
     assert "standard_errors" not in columns
     assert "_standard_errors" not in report
 
     average_rows, average_columns = analyze_eval_results.language_average_table(
         [base, variant]
     )
-    assert [row['variant'] for row in average_rows] == ['base', 'C1']
+    assert [row['variant'] for row in average_rows] == ['Gemma4 4B Base', 'Gemma4 4B']
     average_path = tmp_path / "evaluation_average_score_by_language.md"
     analyze_eval_results.write_language_average_markdown(
         str(average_path), average_rows, average_columns
@@ -493,7 +1328,7 @@ def test_benchmark_table_matches_grouped_report_format(tmp_path: Path) -> None:
     assert average_report.startswith("# Gemma4 4B (Full CPT)\n\n")
     assert "| Variant | Guarani Average | Guarani Gain | English Average | English Gain | Spanish Average | Spanish Gain |" in average_report
     assert "95% confidence intervals" not in average_report
-    assert "| C1 |" in average_report
+    assert "| Gemma4 4B |" in average_report
     assert "full_C1_kuatia" not in average_report
     assert "## Variant reference\n* C1: Kuatia" in average_report
     assert "Token totals are the number of tokens" in average_report
@@ -513,6 +1348,43 @@ def test_benchmark_table_matches_grouped_report_format(tmp_path: Path) -> None:
         ("gemma4_4b", "llama3_8b"),
         [base, variant, {"training_method": "lora"}],
     ) == "Gemma4 4B, Llama3 8B (Full CPT, LoRA)"
+
+
+def test_language_average_report_explains_parenthetical_ci_without_header_suffix(
+    tmp_path: Path,
+) -> None:
+    rows = [
+        {
+            "model_key": "gemma4_4b",
+            "variant": "base",
+            "training_method": "base",
+            "guarani_average": 50.0,
+            "guarani_average_stderr": 1.0,
+            "guarani_gain_base": None,
+            "guarani_is_base": True,
+        },
+        {
+            "model_key": "gemma4_4b",
+            "variant": "C7 (LoRA r64)",
+            "training_method": "lora",
+            "guarani_average": 60.0,
+            "guarani_average_stderr": 0.5,
+            "guarani_gain_base": 10.0,
+            "guarani_is_base": False,
+        },
+    ]
+    columns = ["variant", "guarani_average", "guarani_gain_base"]
+    output_path = tmp_path / "evaluation_average_score_by_language.md"
+
+    analyze_eval_results.write_language_average_markdown(
+        str(output_path), rows, columns
+    )
+    report = output_path.read_text(encoding="utf-8")
+
+    assert "| Variant | Guarani Average | Guarani Gain |" in report
+    assert "(-95% CI, +95% CI)" not in report
+    assert "60.00 (59.02, 60.98)" in report
+    assert "Values in parentheses are the lower and upper bounds" in report
 
 
 def test_task_specs_apply_matrix_overrides_per_task() -> None:
@@ -539,7 +1411,7 @@ def test_task_specs_apply_matrix_overrides_per_task() -> None:
     ]
 
 
-def test_split_overrides_bypass_lm_eval_request_cache() -> None:
+def test_mutated_task_data_bypasses_lm_eval_request_cache() -> None:
     task = SimpleNamespace()
     calls = []
 
@@ -547,7 +1419,7 @@ def test_split_overrides_bypass_lm_eval_request_cache() -> None:
         calls.append(kwargs)
 
     task.build_all_requests = build_all_requests
-    eval_config._disable_request_cache_for_split_overrides(task)
+    eval_config._disable_request_cache_for_task_data(task)
     task.build_all_requests(cache_requests=True, rewrite_requests_cache=True)
 
     assert calls == [{'cache_requests': False, 'rewrite_requests_cache': False}]
@@ -693,7 +1565,7 @@ def test_language_average_includes_flores_chrf_but_not_bleu_and_formats_ci(
         str(output_path), average_rows, columns
     )
     report = output_path.read_text(encoding="utf-8")
-    assert "| base | **50.00 (49.02, 50.98)** | **--** |  | -- |  | -- |" in report
+    assert "| Gemma4 4B Base | **50.00 (49.02, 50.98)** | **--** |  | -- |  | -- |" in report
     assert analyze_eval_results.default_language_average_table_name() == (
         "evaluation_average_score_by_language.md"
     )
@@ -775,7 +1647,7 @@ def test_perplexity_report_uses_short_variant_headers_and_reference(tmp_path: Pa
     )
     report = output_path.read_text(encoding="utf-8")
     assert report.startswith("# Gemma4 4B (Full CPT)\n\n")
-    assert "| Perplexity metric | base | C1 |" in report
+    assert "| Perplexity metric | Gemma4 4B Base | Gemma4 4B |" in report
     assert "| word perplexity | 100.00 | **10.00** |" in report
     assert "coreguapa" not in report.lower()
     assert "## Variant reference" in report
@@ -814,7 +1686,7 @@ def test_percentage_by_benchmark_csv_includes_variant_confidence_intervals(
     report = output_path.read_text(encoding="utf-8")
     assert output_path.name == "evaluation_percentage_by_benchmark_gemma4_4b.csv"
     assert "Instances" not in report
-    assert "Metric,base,CI base,C1,CI C1" in report
+    assert "Metric,Gemma4 4B Base,CI Gemma4 4B Base,Gemma4 4B,CI Gemma4 4B" in report
     assert '0.500,"[0.480, 0.520]",0.600,"[0.561, 0.639]"' in report
     assert "Gain Global MMLU Lite Normalized Accuracy,--,,20.00%," in report
 
@@ -838,7 +1710,12 @@ def test_new_guarani_tasks_use_distinct_fewshot_and_scored_splits() -> None:
             f"configs/evaluation/{model}_eval_matrix.yaml"
         )
         suite = matrix["suites"]["guarani_benchmarks"]
-        assert suite["tasks"] == ["guarani_mgsm_direct", "guarani_wnli"]
+        assert suite["tasks"] == [
+            "guarani_mgsm_direct",
+            "guarani_wnli",
+            "guarani_piqa",
+            "guarani_truthfulqa_mc1",
+        ]
         assert suite["task_overrides"]["guarani_mgsm_direct"] == {
             "metrics": ["exact_match"],
             "num_fewshot": 5,
@@ -852,9 +1729,334 @@ def test_new_guarani_tasks_use_distinct_fewshot_and_scored_splits() -> None:
             "test_split": "dev",
         }
         assert "guarani_benchmarks" in matrix["profiles"]["experiments"]["suites"]
+        assert suite["task_overrides"]["guarani_truthfulqa_mc1"] == {
+            "metrics": ["acc"],
+            "num_fewshot": 6,
+            "fewshot_split": "train",
+            "test_split": "validation",
+        }
         assert matrix["suites"]["global_mmlu_lite"]["task_overrides"][
             "guarani_global_mmlu_lite"
         ]["fewshot_split"] == "dev"
+
+
+def test_guarani_piqa_is_zero_shot_and_available_as_a_benchmark() -> None:
+    task = eval_config.load_lm_eval_task_yaml(
+        "evaluation/lm_eval_tasks/guarani_piqa.yaml"
+    )
+    assert task["dataset_path"] == "guaran-ia/gn-piqa"
+    assert task["num_fewshot"] == 0
+    assert task["test_split"] == "test"
+    assert task["doc_to_text"] == "{{prompt.strip()}}\nMbohovái:"
+    assert task["doc_to_choice"] == "{{[solution0, solution1]}}"
+    assert task["doc_to_target"] == "label"
+    assert task["doc_to_decontamination_query"] == "prompt"
+    assert [metric["metric"] for metric in task["metric_list"]] == ["acc_norm"]
+
+    for model in ("gemma3-4", "gemma4-2", "gemma4-4", "gemma4-12"):
+        matrix = generate_eval_configs.load_yaml(
+            f"configs/evaluation/{model}_eval_matrix.yaml"
+        )
+        task_name, suite_name = eval_benchmark.find_benchmark_task(
+            matrix, "piqa", "gn", "experiments"
+        )
+        assert (task_name, suite_name) == ("guarani_piqa", "guarani_benchmarks")
+        assert matrix["suites"][suite_name]["task_overrides"][task_name] == {
+            "metrics": ["acc_norm"],
+            "num_fewshot": 0,
+        }
+
+    assert any(
+        score_spec["label"] == "PIQA GN (acc_norm)"
+        and "guarani_piqa_acc_norm" in score_spec["metrics"]
+        for score_spec in analyze_eval_results.BENCHMARK_SCORE_SPECS
+    )
+
+
+def test_guarani_truthfulqa_task_is_added_to_all_evaluation_matrices() -> None:
+    task = eval_config.load_lm_eval_task_yaml(
+        "evaluation/lm_eval_tasks/guarani_truthfulqa_mc1.yaml"
+    )
+    assert task["dataset_path"] == "guaran-ia/gn-truthfulqa"
+    assert task["dataset_name"] == "multiple_choice"
+    assert task["training_split"] == "train"
+    assert task["test_split"] == "validation"
+    assert task["doc_to_choice"] == "{{mc1_targets.choices}}"
+    assert task["doc_to_target"] == 0
+
+    for model in ("gemma3-4", "gemma3-12", "gemma4-2", "gemma4-4", "gemma4-12"):
+        matrix = generate_eval_configs.load_yaml(
+            f"configs/evaluation/{model}_eval_matrix.yaml"
+        )
+        suite = matrix["suites"]["guarani_benchmarks"]
+        assert "guarani_truthfulqa_mc1" in suite["tasks"]
+        assert suite["task_overrides"]["guarani_truthfulqa_mc1"] == {
+            "metrics": ["acc"],
+            "num_fewshot": 6,
+            "fewshot_split": "train",
+            "test_split": "validation",
+        }
+        assert eval_benchmark.find_benchmark_task(
+            matrix, "truthfulqa", "gn", "experiments"
+        ) == ("guarani_truthfulqa_mc1", "guarani_benchmarks")
+
+    assert any(
+        spec["label"] == "TruthfulQA-MC1 GN (acc)"
+        and "guarani_truthfulqa_mc1_acc" in spec["metrics"]
+        for spec in analyze_eval_results.BENCHMARK_SCORE_SPECS
+    )
+
+
+def test_guarani_truthfulqa_fallback_sample_is_random_once_then_reused(
+    tmp_path: Path,
+) -> None:
+    class FakeRandom:
+        def __init__(self, chosen: list[int]) -> None:
+            self.chosen = chosen
+            self.calls = 0
+
+        def sample(self, population: range, count: int) -> list[int]:
+            self.calls += 1
+            assert count == len(self.chosen)
+            assert set(self.chosen) <= set(population)
+            return self.chosen
+
+    rows = [{"id": index, "question": f"Q{index}"} for index in range(8)]
+    manifest_path = str(tmp_path / "fewshot.json")
+    first_random = FakeRandom([3, 1])
+    first_dataset = {"train": rows[:4], "validation": rows[4:]}
+
+    eval_config.prepare_guarani_truthfulqa_dataset(
+        first_dataset, manifest_path, sample_indices=first_random
+    )
+
+    assert first_random.calls == 1
+    assert [row["id"] for row in first_dataset["train"]] == [0, 1, 2, 3, 7, 5]
+    assert [row["id"] for row in first_dataset["validation"]] == [4, 6]
+
+    second_random = FakeRandom([0, 2])
+    second_dataset = {"train": rows[:4], "validation": rows[4:]}
+    eval_config.prepare_guarani_truthfulqa_dataset(
+        second_dataset, manifest_path, sample_indices=second_random
+    )
+
+    assert second_random.calls == 0
+    assert [row["id"] for row in second_dataset["train"]] == [0, 1, 2, 3, 7, 5]
+    assert [row["id"] for row in second_dataset["validation"]] == [4, 6]
+
+
+def test_guarani_truthfulqa_fallback_handles_missing_train_and_rejects_stale_cache(
+    tmp_path: Path,
+) -> None:
+    class FakeRandom:
+        def sample(self, population: range, count: int) -> list[int]:
+            return list(population)[:count]
+
+    rows = [{"id": index, "question": f"Q{index}"} for index in range(8)]
+    manifest_path = str(tmp_path / "fewshot.json")
+    dataset = {"validation": rows}
+    eval_config.prepare_guarani_truthfulqa_dataset(
+        dataset, manifest_path, sample_indices=FakeRandom()
+    )
+
+    assert [row["id"] for row in dataset["train"]] == list(range(6))
+    assert [row["id"] for row in dataset["validation"]] == [6, 7]
+
+    changed_dataset = {
+        "validation": rows[:-1] + [{"id": 99, "question": "changed"}]
+    }
+    with pytest.raises(ValueError, match="does not match the current dataset"):
+        eval_config.prepare_guarani_truthfulqa_dataset(
+            changed_dataset, manifest_path, sample_indices=FakeRandom()
+        )
+
+
+def test_include_2_0_tasks_use_paper_protocol_and_zero_shot() -> None:
+    from evaluation.lm_eval_tasks import utils
+
+    class FakeDataset:
+        column_names = ["country", "question", "choices", "answer"]
+
+        def __init__(self, rows: list[dict[str, object]]) -> None:
+            self.rows = rows
+
+        def map(self, function: object) -> "FakeDataset":
+            return FakeDataset([function(row) for row in self.rows])
+
+        def filter(self, function: object) -> "FakeDataset":
+            return FakeDataset([row for row in self.rows if function(row)])
+
+        def __len__(self) -> int:
+            return len(self.rows)
+
+    source_row = {
+        "country": "Paraguay",
+        "question": "Mba'épa Paraguay retã táva guasu?",
+        "choices": ["Asunción", "Encarnación", "Ciudad del Este", "Villarrica"],
+        "answer": "A",
+    }
+    processed = utils.process_include_docs(FakeDataset([source_row]))
+    assert processed.rows[0]["answer_letter"] == "A"
+    assert processed.rows[0]["choices"] == source_row["choices"]
+    include_prompt = utils.doc_to_include_text(processed.rows[0])
+    assert "Question from Paraguay" in include_prompt
+    assert "<answer>A/B/C/D</answer>" in include_prompt
+
+    other_country_row = {**source_row, "country": "Argentina"}
+    whitespace_country_row = {**source_row, "country": " Paraguay "}
+    spanish_processed = utils.process_spanish_include_docs(
+        FakeDataset([source_row, other_country_row, whitespace_country_row])
+    )
+    assert [row["country"] for row in spanish_processed.rows] == ["Paraguay"]
+
+    class IncludeTask:
+        def __init__(self) -> None:
+            self.config = SimpleNamespace(test_split="test", process_docs=object())
+            self.dataset = {"test": FakeDataset([source_row, other_country_row])}
+            self.task_docs = self.dataset["test"]
+            self.features = list(FakeDataset.column_names)
+            self._training_docs = None
+            self._fewshot_docs = None
+
+        def set_config(self, key: str, value: object) -> None:
+            setattr(self.config, key, value)
+
+        def build_all_requests(self, **kwargs: object) -> dict[str, object]:
+            return kwargs
+
+    task = IncludeTask()
+    assert eval_config._filter_spanish_include_task(task) == 1
+    assert [row["country"] for row in task.dataset["test"].rows] == ["Paraguay"]
+    assert task.config.process_docs is None
+    assert task.task_docs is task.dataset["test"]
+    assert task.build_all_requests(
+        cache_requests=True, rewrite_requests_cache=True
+    ) == {"cache_requests": False, "rewrite_requests_cache": False}
+
+    assert (
+        len(utils.process_include_docs(FakeDataset([source_row, other_country_row])).rows)
+        == 2
+    )
+    with pytest.raises(ValueError, match="no documents.*Paraguay"):
+        utils.process_spanish_include_docs(FakeDataset([other_country_row]))
+
+    legacy_row = {
+        "country": "Paraguay",
+        "question": "Pregunta",
+        "options": source_row["choices"],
+        "answer": 3,
+    }
+    assert utils.process_include_docs(FakeDataset([legacy_row])).rows[0][
+        "answer_letter"
+    ] == "D"
+
+    assert utils.process_include_results(
+        {"answer_letter": "B"}, ["Reasoning\n<answer>B</answer>"]
+    ) == {"em_hard": 1.0, "em_soft": 1.0}
+    assert utils.process_include_results(
+        {"answer_letter": "B"}, ["<answer>B. Madrid</answer>"]
+    ) == {"em_hard": 0.0, "em_soft": 1.0}
+    assert utils.process_include_results(
+        {"answer_letter": "C"}, ["The answer is C."]
+    ) == {"em_hard": 0.0, "em_soft": 1.0}
+
+
+def test_local_copa_es_task_avoids_upstream_transformers_metrics_import() -> None:
+    from evaluation.lm_eval_tasks import utils
+
+    task_dir = Path(__file__).resolve().parents[1] / "evaluation/lm_eval_tasks"
+    config = eval_config.load_lm_eval_task_yaml(
+        str(task_dir / "copa_es.yaml")
+    )
+    assert config["dataset_path"] == "BSC-LT/COPA-es"
+    assert config["validation_split"] == "validation"
+    assert config["test_split"] == "test"
+    assert config["process_docs"] == "utils.process_docs_copa_es"
+    assert config["doc_to_choice"] == "{{[choice1, choice2]}}"
+    assert config["doc_to_target"] == "{{choice1 if label == 0 else choice2}}"
+
+    class FakeDataset:
+        def __init__(self, rows: list[dict[str, object]]) -> None:
+            self.rows = rows
+
+        def map(self, function: object) -> "FakeDataset":
+            return FakeDataset([function(row) for row in self.rows])
+
+    processed = utils.process_docs_copa_es(
+        FakeDataset([{"choice1": "El Retrete", "choice2": "El agua"}])
+    )
+    assert processed.rows == [{"choice1": "el Retrete", "choice2": "el agua"}]
+    assert utils.process_include_results(
+        {"answer_letter": "D"}, ["I cannot determine the answer."]
+    ) == {"em_hard": 0.0, "em_soft": 0.0}
+
+    for task_name, config_name in (
+        ("guarani_include_2_0", "guarani"),
+        ("spanish_include_2_0", "spanish"),
+    ):
+        task = eval_config.load_lm_eval_task_yaml(
+            str(task_dir / f"{task_name}.yaml")
+        )
+        assert task["dataset_path"] == "epfl-nlp/include-2.0"
+        assert task["dataset_name"] == config_name
+        assert task["test_split"] == "test"
+        assert task["num_fewshot"] == 0
+        assert [item["metric"] for item in task["metric_list"]] == [
+            "em_hard",
+            "em_soft",
+        ]
+        expected_processor = (
+            "utils.process_spanish_include_docs"
+            if task_name == "spanish_include_2_0"
+            else "utils.process_include_docs"
+        )
+        assert task["process_docs"] == expected_processor
+
+    for model in ("gemma3-4", "gemma4-2", "gemma4-4", "gemma4-12"):
+        matrix = generate_eval_configs.load_yaml(
+            f"configs/evaluation/{model}_eval_matrix.yaml"
+        )
+        suite = matrix["suites"]["include_2_0"]
+        assert suite["tasks"] == ["guarani_include_2_0", "spanish_include_2_0"]
+        assert "include_2_0" in matrix["profiles"]["experiments"]["suites"]
+        config = generate_eval_configs.evaluation_config(
+            matrix, "experiments", "include_2_0", "base", None, None
+        )
+        assert not config.get("apply_chat_template", False)
+        assert not config.get("system_instruction")
+        assert config["task_overrides"]["guarani_include_2_0"]["num_fewshot"] == 0
+        assert config["task_overrides"]["spanish_include_2_0"]["num_fewshot"] == 0
+
+        for language, task_name in (
+            ("gn", "guarani_include_2_0"),
+            ("es", "spanish_include_2_0"),
+        ):
+            assert eval_benchmark.find_benchmark_task(
+                matrix, "include", language, "experiments"
+            ) == (task_name, "include_2_0")
+
+    assert {
+        score_spec["label"]
+        for score_spec in analyze_eval_results.BENCHMARK_SCORE_SPECS
+        if "INCLUDE 2.0" in score_spec["label"]
+    } == {"INCLUDE 2.0 GN (em_soft)", "INCLUDE 2.0 ES (em_soft)"}
+    report_rows, _ = analyze_eval_results.benchmark_table(
+        [
+            {
+                "model_key": "gemma4_4b",
+                "variant": "base",
+                "training_method": "base",
+                "guarani_include_2_0_em_soft": 0.71,
+                "spanish_include_2_0_em_soft": 0.82,
+            }
+        ],
+        "all",
+        {},
+    )
+    assert {row["benchmark"] for row in report_rows} >= {
+        "INCLUDE 2.0 GN (em_soft)",
+        "INCLUDE 2.0 ES (em_soft)",
+    }
 
 
 def test_spanish_wnli_uses_csv_files_instead_of_dataset_script() -> None:

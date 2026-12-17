@@ -1,0 +1,121 @@
+output_dir: data
+tokenizer: google/gemma-3-4b-pt
+seed: 20260721
+
+split_config: data/kuatia_config.yaml
+
+sources:
+  kuatia:
+    name: kuatia
+    dataset: guaran-ia/kuatia
+    version: compiled_full
+    split: all
+    loader: datasets
+    requested_revision: main
+    commit_id: null
+    selection_path: data/selections/kuatia.selection.jsonl.gz
+
+  fineweb_edu_es:
+    name: fineweb_edu_es
+    dataset: guaran-ia/fineweb-edu-es-refined
+    version: null
+    split: train
+    text_column: text_refined
+    id_column: id
+    loader: datasets
+    requested_revision: main
+    commit_id: null
+    selection_path: data/selections/fineweb_edu_es20.selection.jsonl.gz
+
+  fineweb_edu_en:
+    name: fineweb_edu_en
+    dataset: guaran-ia/fineweb-edu-refined
+    version: null
+    split: train
+    text_column: text_refined
+    id_column: id
+    loader: datasets
+    requested_revision: main
+    commit_id: null
+    selection_path: data/selections/fineweb_edu_en20.selection.jsonl.gz
+
+corpora:
+  C1_kuatia:
+    kuatia:
+      include_synthetic: true
+    augmentations: []
+
+  C2_kuatia_no_synthetic:
+    kuatia:
+      include_synthetic: false
+    augmentations: []
+
+  C3_kuatia_es20:
+    kuatia:
+      include_synthetic: true
+    augmentations:
+      - source: fineweb_edu_es
+        ratio: 0.2
+        ratio_reference: C1_kuatia
+        train_selection_path: data/selections/C3_kuatia_es20.fineweb_edu_es.train.selection.jsonl.gz
+        validation_selection_path: data/selections/C3_kuatia_es20.fineweb_edu_es.validation.selection.jsonl.gz
+
+  C4_kuatia_no_synthetic_es20:
+    kuatia:
+      include_synthetic: false
+    augmentations:
+      - source: fineweb_edu_es
+        ratio: 0.2
+        ratio_reference: C1_kuatia
+        train_selection_path: data/selections/C3_kuatia_es20.fineweb_edu_es.train.selection.jsonl.gz
+        validation_selection_path: data/selections/C3_kuatia_es20.fineweb_edu_es.validation.selection.jsonl.gz
+
+  C5_kuatia_en20:
+    kuatia:
+      include_synthetic: true
+    augmentations:
+      - source: fineweb_edu_en
+        ratio: 0.2
+        ratio_reference: C1_kuatia
+        train_selection_path: data/selections/C5_kuatia_en20.fineweb_edu_en.train.selection.jsonl.gz
+        validation_selection_path: data/selections/C5_kuatia_en20.fineweb_edu_en.validation.selection.jsonl.gz
+
+  C6_kuatia_no_synthetic_en20:
+    kuatia:
+      include_synthetic: false
+    augmentations:
+      - source: fineweb_edu_en
+        ratio: 0.2
+        ratio_reference: C1_kuatia
+        train_selection_path: data/selections/C5_kuatia_en20.fineweb_edu_en.train.selection.jsonl.gz
+        validation_selection_path: data/selections/C5_kuatia_en20.fineweb_edu_en.validation.selection.jsonl.gz
+
+  C7_kuatia_es10_en10:
+    kuatia:
+      include_synthetic: true
+    augmentations:
+      - source: fineweb_edu_es
+        ratio: 0.1
+        ratio_reference: C1_kuatia
+        train_selection_path: data/selections/C7_C8_kuatia_es10_en10.fineweb_edu_es.train.selection.jsonl.gz
+        validation_selection_path: data/selections/C7_C8_kuatia_es10_en10.fineweb_edu_es.validation.selection.jsonl.gz
+      - source: fineweb_edu_en
+        ratio: 0.1
+        ratio_reference: C1_kuatia
+        train_selection_path: data/selections/C7_C8_kuatia_es10_en10.fineweb_edu_en.train.selection.jsonl.gz
+        validation_selection_path: data/selections/C7_C8_kuatia_es10_en10.fineweb_edu_en.validation.selection.jsonl.gz
+
+  C8_kuatia_no_synthetic_es10_en10:
+    kuatia:
+      include_synthetic: false
+    augmentations:
+      - source: fineweb_edu_es
+        ratio: 0.1
+        ratio_reference: C1_kuatia
+        train_selection_path: data/selections/C7_C8_kuatia_es10_en10.fineweb_edu_es.train.selection.jsonl.gz
+        validation_selection_path: data/selections/C7_C8_kuatia_es10_en10.fineweb_edu_es.validation.selection.jsonl.gz
+      - source: fineweb_edu_en
+        ratio: 0.1
+        ratio_reference: C1_kuatia
+        train_selection_path: data/selections/C7_C8_kuatia_es10_en10.fineweb_edu_en.train.selection.jsonl.gz
+        validation_selection_path: data/selections/C7_C8_kuatia_es10_en10.fineweb_edu_en.validation.selection.jsonl.gz

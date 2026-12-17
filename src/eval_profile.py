@@ -271,7 +271,13 @@ def exist_trained_variant(config_path: str) -> bool | None:
     multiple=True,
     help='Config filename, stem, path, or glob pattern to skip. Repeat for multiple exclusions.',
 )
-def main(profile: str, model_key: str | None, exclude_patterns: tuple[str, ...]) -> None:
+@click.option('--resume', is_flag=True, default=False, help='Resume completed tasks from prior runs.')
+def main(
+    profile: str,
+    model_key: str | None,
+    exclude_patterns: tuple[str, ...],
+    resume: bool,
+) -> None:
     """Run all evaluation configs in one profile.
 
     Args:
@@ -302,7 +308,7 @@ def main(profile: str, model_key: str | None, exclude_patterns: tuple[str, ...])
 
         if exist_train_model is not False:
             print(f'[run] {config_path}', flush=True)
-            run_evaluation(config_path)
+            run_evaluation(config_path, resume=resume)
 
 
 if __name__ == '__main__':

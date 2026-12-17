@@ -80,6 +80,24 @@ BENCHMARK_SCORE_SPECS = (
         'scale': 100.0,
     },
     {
+        'label': 'PIQA GN (acc_norm)',
+        'languages': ('gn',),
+        'metrics': ('guarani_piqa_acc_norm',),
+        'scale': 100.0,
+    },
+    {
+        'label': 'TruthfulQA-MC1 GN (acc)',
+        'languages': ('gn',),
+        'metrics': ('guarani_truthfulqa_mc1_acc',),
+        'scale': 100.0,
+    },
+    {
+        'label': 'INCLUDE 2.0 GN (em_soft)',
+        'languages': ('gn',),
+        'metrics': ('guarani_include_2_0_em_soft',),
+        'scale': 100.0,
+    },
+    {
         'label': 'Global MMLU Lite EN (acc)',
         'languages': ('en',),
         'metrics': ('english_global_mmlu_lite_acc',),
@@ -89,6 +107,12 @@ BENCHMARK_SCORE_SPECS = (
         'label': 'Global MMLU Lite ES (acc)',
         'languages': ('es',),
         'metrics': ('spanish_global_mmlu_lite_acc',),
+        'scale': 100.0,
+    },
+    {
+        'label': 'INCLUDE 2.0 ES (em_soft)',
+        'languages': ('es',),
+        'metrics': ('spanish_include_2_0_em_soft',),
         'scale': 100.0,
     },
     {
@@ -943,6 +967,15 @@ def merge_profile_values(*values: Any) -> str:
     return ','.join(sorted(profiles))
 
 
+def lora_rank_sort_key(row: dict[str, Any]) -> int:
+    """Return a numeric LoRA-rank sort key, placing non-LoRA variants first."""
+    rank = row.get('lora_rank')
+    try:
+        return int(rank) if rank is not None else -1
+    except (TypeError, ValueError):
+        return -1
+
+
 def collapse_global_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Copy global metrics onto corpus rows and remove redundant global rows.
 
@@ -1046,7 +1079,7 @@ def merge_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         key=lambda item: (
             str(item.get('model_key') or ''),
             str(item.get('training_method') or ''),
-            str(item.get('lora_rank') or ''),
+            lora_rank_sort_key(item),
             str(item.get('corpus') or ''),
             str(item.get('eval_corpus') or ''),
             str(item.get('variant') or ''),
@@ -1241,11 +1274,16 @@ def write_csv(path: str, rows: list[dict[str, Any]], columns: list[str]) -> None
     Returns:
         None.
     """
+    variants = unique_variant_rows(rows)
+    labels = dict(zip(map(variant_key, variants), benchmark_model_labels(variants)))
     with open(path, 'w', encoding='utf-8', newline='') as handle:
         writer = csv.DictWriter(handle, fieldnames=columns)
         writer.writeheader()
         for row in rows:
-            writer.writerow({column: row.get(column) for column in columns})
+            values = row | {'variant': labels[variant_key(row)]}
+            writer.writerow({column: values.get(column) for column in columns})
+    if 'variant' in columns:
+        write_csv_cpt_metadata(path, variants)
 
 
 def write_markdown(path: str, rows: list[dict[str, Any]], columns: list[str]) -> None:
@@ -1259,12 +1297,17 @@ def write_markdown(path: str, rows: list[dict[str, Any]], columns: list[str]) ->
     Returns:
         None.
     """
+    variants = unique_variant_rows(rows)
+    labels = dict(zip(map(variant_key, variants), benchmark_model_labels(variants)))
     with open(path, 'w', encoding='utf-8') as handle:
         handle.write('| ' + ' | '.join(columns) + ' |\n')
         handle.write('| ' + ' | '.join(['---'] * len(columns)) + ' |\n')
         for row in rows:
-            values = [format_value(row.get(column)).replace('|', '\\|') for column in columns]
+            display_row = row | {'variant': labels[variant_key(row)]}
+            values = [format_value(display_row.get(column)).replace('|', '\\|') for column in columns]
             handle.write('| ' + ' | '.join(values) + ' |\n')
+        if 'variant' in columns:
+            write_shared_cpt_note(handle, variants)
 
 
 def is_flores_metric(metric: str) -> bool:
@@ -1351,12 +1394,19 @@ def collect_metric_sample_counts(
     evaluation_root: str,
     model_keys: tuple[str, ...],
     profile_names: tuple[str, ...],
+    *,
+    exclude_base: bool = False,
 ) -> dict[str, int]:
     """Collect evaluated sample counts by raw metric name from result artifacts."""
     counts: dict[str, int] = {}
     for path, data in selected_result_artifacts(
         evaluation_root, model_keys, profile_names
     ):
+        if exclude_base:
+            metadata = data.get('metadata')
+            variant = metadata.get('variant') if isinstance(metadata, dict) else None
+            if (variant or metadata_from_path(path, evaluation_root)['variant']) == 'base':
+                continue
         task_counts = data.get('n-samples', {})
         if not isinstance(task_counts, dict):
             task_counts = {}
@@ -1508,13 +1558,13 @@ def report_markdown(
             row.get('variant') != 'base',
             str(row.get('training_method') or ''),
             str(row.get('corpus') or ''),
-            str(row.get('lora_rank') or ''),
+            lora_rank_sort_key(row),
         )
     )
     model_names = sorted(
         {str(row.get('model_key')) for row in variants if row.get('model_key')}
     )
-    model_labels = [str(row.get('variant') or 'unknown') for row in variants]
+    model_labels = benchmark_model_labels(variants)
     metric_names = [metric for metric in metrics if not metric.endswith('_gain_base')]
     metric_names = sorted(metric_names, key=report_metric_sort_key)
 
@@ -1657,6 +1707,7 @@ def report_markdown(
                 f'{language_name} ({language}) | {metric_meaning(metric)} | '
                 f'{count_label} |\n'
             )
+        write_shared_cpt_note(handle, variants)
 
 
 def report_csv(
@@ -1673,7 +1724,7 @@ def report_csv(
             row.get('variant') != 'base',
             str(row.get('training_method') or ''),
             str(row.get('corpus') or ''),
-            str(row.get('lora_rank') or ''),
+            lora_rank_sort_key(row),
         )
     )
     metric_names = sorted(
@@ -1685,7 +1736,7 @@ def report_csv(
         writer.writerow(['Gain rows show relative percentage change from the matching base model; positive values indicate improvement.'])
         writer.writerow(
             ['metric', 'Instances']
-            + [model_column_label(row) for row in variants]
+            + benchmark_model_labels(variants)
         )
         for metric in metric_names:
             label = report_metric_label(metric)
@@ -1711,46 +1762,7 @@ def report_csv(
                         for row in variants
                     ]
                 )
-
-
-def pretty_variant_labels(variants: list[dict[str, Any]]) -> list[str]:
-    """Create short, unique corpus-based labels for the pretty CSV columns."""
-    labels = []
-    for row in variants:
-        if row.get('variant') == 'base':
-            labels.append('base')
-            continue
-        variant = str(row.get('variant') or '')
-        corpus = str(row.get('corpus') or '')
-        match = re.search(r'(?:^|_)C\d+(?:_|$)', variant)
-        if match is None:
-            match = re.search(r'(?:^|_)C\d+(?:_|$)', corpus)
-        label = match.group(0).strip('_') if match else variant.removeprefix('full_') or corpus or 'unknown'
-        labels.append(label)
-    original_labels = labels.copy()
-
-    for index, label in enumerate(labels):
-        if original_labels.count(label) <= 1:
-            continue
-
-        row = variants[index]
-        if row.get('variant') == 'base':
-            labels[index] = f'{label} ({row.get("model_key") or "model"})'
-            continue
-        method = str(row.get('training_method') or '').lower()
-        if method == 'lora':
-            disambiguator = f'LoRA r{row["lora_rank"]}' if row.get('lora_rank') else 'LoRA'
-        elif method == 'full':
-            disambiguator = 'full'
-        else:
-            disambiguator = method or str(row.get('variant') or 'variant')
-        labels[index] = f'{label} ({disambiguator})'
-
-    for index, label in enumerate(labels):
-        if labels.count(label) > 1:
-            labels[index] = f'{label}, {variants[index].get("model_key") or "model"}'
-
-    return labels
+    write_csv_cpt_metadata(path, variants)
 
 
 def pretty_metric_label(metric: str) -> str:
@@ -1866,6 +1878,8 @@ def pretty_report_csv(
     rows: list[dict[str, Any]],
     metrics: list[str],
     sample_counts: dict[str, int],
+    *,
+    include_gains: bool = True,
 ) -> None:
     """Write grouped benchmark scores, their CIs, and base-relative gains."""
     variants = unique_variant_rows(rows)
@@ -1875,10 +1889,10 @@ def pretty_report_csv(
             row.get('variant') != 'base',
             str(row.get('training_method') or ''),
             str(row.get('corpus') or ''),
-            str(row.get('lora_rank') or ''),
+            lora_rank_sort_key(row),
         )
     )
-    labels = pretty_variant_labels(variants)
+    labels = benchmark_model_labels(variants)
     metric_names = [
         metric
         for metric in metrics
@@ -1957,7 +1971,7 @@ def pretty_report_csv(
                     score_cells.extend([f'{displayed:.3f}', ci])
                 writer.writerow(score_cells)
                 gain_column = f'{metric}_gain_base'
-                if any(gain_column in row for row in variants):
+                if include_gains and any(gain_column in row for row in variants):
                     gain_cells = [f'Gain {label}']
                     for row in variants:
                         gain_cells.extend(
@@ -1996,20 +2010,23 @@ def pretty_report_csv(
                         ]
                     )
                 writer.writerow(average_cells)
-                average_gain_cells = ['Average gain']
-                for row, gain in zip(variants, average_gains):
-                    average_gain_cells.extend(
-                        [
-                            '--'
-                            if row.get('variant') == 'base'
-                            else f'{gain:.2f}%'
-                            if gain is not None
-                            else '',
-                            '',
-                        ]
-                    )
-                writer.writerow(average_gain_cells)
+                if include_gains:
+                    average_gain_cells = ['Average gain']
+                    for row, gain in zip(variants, average_gains):
+                        average_gain_cells.extend(
+                            [
+                                '--'
+                                if row.get('variant') == 'base'
+                                else f'{gain:.2f}%'
+                                if gain is not None
+                                else '',
+                                '',
+                            ]
+                        )
+                    writer.writerow(average_gain_cells)
             writer.writerow([])
+    write_csv_cpt_metadata(path, variants)
+
 
 def model_column_label(row: dict[str, Any]) -> str:
     """Build a display label for one model variant column.
@@ -2218,37 +2235,87 @@ def benchmark_report_heading(
     return heading
 
 
+def shared_cpt_setup(variants: list[dict[str, Any]]) -> tuple[Any, ...] | None:
+    """Return the common setup only when it can identify every trained variant."""
+    trained = [
+        row for row in variants
+        if row.get('training_method') != 'base' and row.get('variant') != 'base'
+    ]
+    setups = {
+        (row.get('training_method'), row.get('corpus'), row.get('lora_rank'))
+        for row in trained
+    }
+    if len(setups) != 1 or len({row.get('model_key') for row in trained}) != len(trained):
+        return None
+    method, corpus, rank = next(iter(setups))
+    if method not in {'full', 'lora'} or not corpus or (method == 'lora' and not rank):
+        return None
+    return method, corpus, rank
+
+
+def cpt_method_label(method: Any, rank: Any) -> str:
+    label = training_method_label(method)
+    return f'{label} r{rank}' if method == 'lora' and rank else label
+
+
+def dataset_configuration_label(corpus: Any) -> str:
+    name = str(corpus or 'Unknown dataset')
+    match = re.match(r'^C\d+(?=_|$)', name)
+    return match.group() if match else name
+
+
 def benchmark_model_labels(variants: list[dict[str, Any]]) -> list[str]:
-    """Return concise corpus labels with qualifiers where labels collide."""
+    """Build model-first variant labels for every evaluation report."""
+    shared = shared_cpt_setup(variants)
     labels = []
     for row in variants:
-        if row.get('variant') == 'base':
-            labels.append('base')
-            continue
-        corpus = str(row.get('corpus') or '')
-        variant = str(row.get('variant') or 'unknown')
-        label = corpus.split('_', 1)[0] if corpus else variant
+        name = model_display_name(str(row.get('model_key') or 'Unknown model'))
+        method = row.get('training_method')
+        if method == 'base' or row.get('variant') == 'base':
+            label = f'{name} Base'
+        elif shared:
+            label = name
+        else:
+            method_label = cpt_method_label(method, row.get('lora_rank'))
+            corpus = row.get('corpus')
+            dataset = dataset_configuration_label(corpus) if corpus else (
+                f"Unknown dataset ({row.get('variant') or 'unknown variant'})"
+            )
+            label = f'{name} {method_label} {dataset}'
         labels.append(label)
 
-    for index, (label, row) in enumerate(zip(labels.copy(), variants)):
-        if labels.count(label) <= 1:
-            continue
-        if row.get('variant') == 'base':
-            continue
-        method = str(row.get('training_method') or '').lower()
-        if method == 'lora':
-            rank = row.get('lora_rank')
-            qualifier = f'LoRA r{rank}' if rank else 'LoRA'
-        elif method == 'full':
-            qualifier = 'Full CPT'
-        else:
-            qualifier = method.title() if method else str(row.get('variant'))
-        labels[index] = f'{label} ({qualifier})'
+    return [
+        f"{label} ({', '.join(str(part) for part in variant_key(row))})"
+        if labels.count(label) > 1 else label
+        for row, label in zip(variants, labels)
+    ]
 
-    for index, label in enumerate(labels.copy()):
-        if labels.count(label) > 1:
-            labels[index] = f'{label} ({model_display_name(str(variants[index].get("model_key") or "model"))})'
-    return labels
+
+def shared_cpt_note(variants: list[dict[str, Any]]) -> str:
+    setup = shared_cpt_setup(variants)
+    if setup is None:
+        return ''
+    method, corpus, rank = setup
+    dataset = dataset_configuration_label(corpus)
+    description = dict(DATASET_CONFIGURATION_NOTES).get(dataset)
+    if description:
+        dataset = f'{dataset}: {description}'
+    return f'Trained variants use {cpt_method_label(method, rank)} with dataset configuration {dataset}.'
+
+
+def write_shared_cpt_note(handle: Any, variants: list[dict[str, Any]]) -> None:
+    note = shared_cpt_note(variants)
+    if note:
+        handle.write(f'\n> **Shared CPT setup:** {note}\n')
+
+
+def write_csv_cpt_metadata(path: str, variants: list[dict[str, Any]]) -> None:
+    """Keep explanatory text outside the CSV data rows."""
+    note = shared_cpt_note(variants)
+    metadata_path = f'{path}.metadata.md'
+    if note or os.path.isfile(metadata_path):
+        with open(metadata_path, 'w', encoding='utf-8') as handle:
+            handle.write(f'{note}\n' if note else 'No shared CPT setup.\n')
 
 
 def score_point_difference(value: Any, base_value: Any) -> float | None:
@@ -2333,9 +2400,7 @@ def benchmark_table(
         table_rows.append(
             {'benchmark': f'**{section_name}**', '_section': True}
         )
-        category_scores: dict[str, list[float]] = {
-            label: [] for label in model_labels
-        }
+        scored_variants = set()
         for spec in category_specs:
             table_row = {'benchmark': spec['label']}
             has_score = False
@@ -2348,7 +2413,7 @@ def benchmark_table(
                     variant_row, spec
                 )
                 if score is not None:
-                    category_scores[model_label].append(score)
+                    scored_variants.add(variant_key(variant_row))
                     has_score = True
                 base_row = bases.get(str(variant_row.get('model_key')))
                 base_score = benchmark_score(base_row, spec) if base_row else None
@@ -2384,7 +2449,7 @@ def benchmark_table(
         for variant_row, model_label in zip(variants, model_labels):
             base_row = bases.get(str(variant_row.get('model_key')))
             # Use each model's base average, then compare rounded display values.
-            if base_row is None or not category_scores.get(model_label):
+            if base_row is None or variant_key(variant_row) not in scored_variants:
                 base_average = None
             else:
                 base_values = [
@@ -2552,6 +2617,8 @@ def language_average_table(
             'model_key': model_key,
             'variant': variant_label,
             'training_method': row.get('training_method'),
+            'corpus': row.get('corpus'),
+            'lora_rank': row.get('lora_rank'),
         }
 
         for language, prefix in (
@@ -2620,12 +2687,10 @@ def write_language_average_markdown(
             for column in columns
             if column.endswith('_average')
         }
-        display_columns = []
-        for column in columns:
-            label = column.removesuffix('_base').replace('_', ' ').title()
-            if ci_available.get(column, False):
-                label += ' (-95% CI, +95% CI)'
-            display_columns.append(label)
+        display_columns = [
+            column.removesuffix('_base').replace('_', ' ').title()
+            for column in columns
+        ]
         handle.write('| ' + ' | '.join(display_columns) + ' |\n')
         handle.write('| ' + ' | '.join(['---'] * len(columns)) + ' |\n')
         column_maxima = {
@@ -2665,14 +2730,16 @@ def write_language_average_markdown(
         if any(ci_available.values()):
             handle.write(
                 '\n>[!Note]\n'
-                '> 95% confidence intervals are approximate normal intervals computed '
-                'as the average score ± 1.96 times its propagated standard error. '
+                '> Values in parentheses are the lower and upper bounds of an '
+                'approximate 95% confidence interval around the average score, '
+                'computed as the average ± 1.96 times its propagated standard error. '
                 'Average standard errors assume independent benchmark estimates. '
                 'An interval is omitted when any included benchmark lacks a finite '
                 'standard error in the evaluation output. '
                 'FLORES+ chrF++ directions contribute to both their source and target '
                 'language averages; FLORES+ BLEU is excluded.\n'
             )
+        write_shared_cpt_note(handle, rows)
         write_dataset_configuration_notes(handle, 'Variant reference')
 
 
@@ -2699,12 +2766,7 @@ def write_benchmark_markdown(
         if model_keys:
             heading = benchmark_report_heading(model_keys, variants)
             handle.write(f'# {heading}\n\n')
-        display_columns = [
-            f'{column} (-95% CI, +95% CI)'
-            if column != 'benchmark' and not column.startswith('Gain ')
-            else column
-            for column in columns
-        ]
+        display_columns = columns
         handle.write('| ' + ' | '.join(display_columns) + ' |\n')
         handle.write('| ' + ' | '.join(['---'] * len(columns)) + ' |\n')
         for row in rows:
@@ -2752,14 +2814,22 @@ def write_benchmark_markdown(
 
         handle.write(
             '\n>[!Note]\n'
-            '> 95% confidence intervals are approximate normal intervals computed '
-            'as the score or average ± 1.96 times its standard error. Average '
-            'standard errors assume independent benchmark estimates. An interval '
-            'is omitted when the evaluation output lacks a finite standard error. '
-            'Gain columns show signed score-point differences from the corresponding '
-            'base model; average gains use displayed rounded scores. FLORES+ BLEU '
+            '> Values in parentheses are the lower and upper bounds of an approximate '
+            '95% confidence interval around the score, computed as the score ± 1.96 '
+            'times its standard error. Average standard errors assume independent '
+            'benchmark estimates. An interval is omitted when the evaluation output '
+            'lacks a finite standard error. '
+        )
+        if any(column.startswith('Gain ') for column in columns):
+            handle.write(
+                'Gain columns show signed score-point differences from the corresponding '
+                'base model; average gains use displayed rounded scores. '
+            )
+        handle.write(
+            'FLORES+ BLEU '
             'is excluded; FLORES+ chrF++ is reported by translation direction.\n'
         )
+        write_shared_cpt_note(handle, variants)
         write_dataset_configuration_notes(handle, 'Variant reference')
 
 
@@ -2955,6 +3025,7 @@ def write_technical_sheet(
                 + ' |\n'
             )
 
+        write_shared_cpt_note(handle, variants)
         handle.write('\n## Benchmarks\n\n')
         columns = ('Benchmark', 'Language', 'Metric', 'Instances', 'Shots', 'Score Split')
         handle.write('| ' + ' | '.join(columns) + ' |\n')
@@ -3041,17 +3112,6 @@ def perplexity_metric_label(eval_corpus: Any, metric_label: str) -> str:
     return re.sub(r'\bcoreguapa\b\s*', '', f'{prefix}{metric_label}', flags=re.IGNORECASE).strip()
 
 
-def perplexity_variant_label(row: dict[str, Any]) -> str:
-    """Return a concise variant label for perplexity comparison columns."""
-    variant = str(row.get('variant') or '')
-    if variant.lower() == 'base':
-        return 'base'
-    match = re.search(r'(?:^|_)C\d+(?:_|$)', variant)
-    if match:
-        return match.group(0).strip('_')
-    corpus = str(row.get('corpus') or '')
-    match = re.search(r'(?:^|_)C\d+(?:_|$)', corpus)
-    return match.group(0).strip('_') if match else variant.removeprefix('full_')
 
 
 def perplexity_table(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
@@ -3063,15 +3123,9 @@ def perplexity_table(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], 
     Returns:
         Table rows and column names.
     """
-    model_labels = []
-    label_by_model_column = {}
-    for row in unique_variant_rows(rows):
-        original_label = model_column_label(row)
-        display_label = perplexity_variant_label(row)
-        if display_label in model_labels:
-            display_label = f'{display_label} ({model_display_name(str(row.get("model_key") or "model"))})'
-        model_labels.append(display_label)
-        label_by_model_column[original_label] = display_label
+    variants = unique_variant_rows(rows)
+    model_labels = benchmark_model_labels(variants)
+    label_by_variant = dict(zip(map(variant_key, variants), model_labels))
     eval_corpora = sorted(
         {
             row.get('eval_corpus')
@@ -3089,9 +3143,9 @@ def perplexity_table(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], 
             if row.get('eval_corpus') == eval_corpus
         ]
         rows_by_model = {
-            label_by_model_column[model_column_label(row)]: row
+            label_by_variant[variant_key(row)]: row
             for row in corpus_rows
-            if model_column_label(row) in label_by_model_column
+            if variant_key(row) in label_by_variant
         }
         for metric, metric_label in PERPLEXITY_METRICS:
             table_row = {
@@ -3165,6 +3219,7 @@ def write_perplexity_markdown(
                 values.append(value)
 
             handle.write('| ' + ' | '.join(values) + ' |\n')
+        write_shared_cpt_note(handle, report_variants)
         write_dataset_configuration_notes(handle, 'Variant reference')
 
 
@@ -3321,6 +3376,11 @@ def analyze_results(
     help='CPT method(s) to include in reports.',
 )
 @click.option(
+    '--exclude-base',
+    is_flag=True,
+    help='Omit base models and gain comparisons from all reports.',
+)
+@click.option(
     '--output-dir',
     default=DEFAULT_RESULTS_DIR,
     type=click.Path(file_okay=False),
@@ -3358,6 +3418,7 @@ def main(
     benchmark_language: str,
     perplexity_markdown_name: str | None,
     language_average_markdown_name: str | None,
+    exclude_base: bool = False,
 ) -> None:
     """Summarize available evaluation results.
 
@@ -3370,6 +3431,7 @@ def main(
         benchmark_language: Benchmark language to include.
         perplexity_markdown_name: Optional perplexity markdown output filename.
         language_average_markdown_name: Optional language-average output filename.
+        exclude_base: Omit base models and base-relative gains.
 
     Returns:
         None.
@@ -3379,10 +3441,15 @@ def main(
         raise click.ClickException(
             f'No evaluation results found for models: {", ".join(model_keys)}'
         )
+    if exclude_base:
+        rows = [row for row in rows if row.get('training_method') != 'base']
+        if not rows:
+            raise click.ClickException('No trained evaluation results remain after excluding base models.')
 
     all_metrics = metric_columns(rows)
     metrics = main_summary_metric_columns(all_metrics)
-    add_improvement_columns(rows, all_metrics)
+    if not exclude_base:
+        add_improvement_columns(rows, all_metrics)
     output_dir = os.path.join(output_dir, output_name_suffix(model_keys))
     os.makedirs(output_dir, exist_ok=True)
     resolved_benchmark_markdown_name = (
@@ -3399,18 +3466,28 @@ def main(
     )
     benchmark_markdown_path = os.path.join(output_dir, resolved_benchmark_markdown_name)
     sample_counts = collect_metric_sample_counts(
-        evaluation_root, model_keys, profile_names
+        evaluation_root, model_keys, profile_names, exclude_base=exclude_base
     )
-    pretty_report_csv(pretty_csv_path, rows, metrics, sample_counts)
+    pretty_report_csv(
+        pretty_csv_path, rows, metrics, sample_counts, include_gains=not exclude_base
+    )
     benchmark_rows, benchmark_columns = benchmark_table(
         rows, benchmark_language, sample_counts
     )
+    variants = unique_variant_rows(rows)
+    report_model_keys = model_keys
+    if exclude_base:
+        benchmark_columns = [
+            column for column in benchmark_columns if not column.startswith('Gain ')
+        ]
+        included_models = {row['model_key'] for row in variants}
+        report_model_keys = tuple(key for key in model_keys if key in included_models)
     write_benchmark_markdown(
         benchmark_markdown_path,
         benchmark_rows,
         benchmark_columns,
-        model_keys,
-        unique_variant_rows(rows),
+        report_model_keys,
+        variants,
     )
     resolved_language_average_markdown_name = (
         language_average_markdown_name or default_language_average_table_name()
@@ -3422,6 +3499,10 @@ def main(
         output_dir, resolved_language_average_markdown_name
     )
     language_average_rows, language_average_columns = language_average_table(rows)
+    if exclude_base:
+        language_average_columns = [
+            column for column in language_average_columns if not column.endswith('_gain_base')
+        ]
     write_language_average_markdown(
         language_average_markdown_path,
         language_average_rows,
@@ -3431,16 +3512,19 @@ def main(
         output_dir,
         add_method_filename_suffix(TECHNICAL_SHEET_FILE_NAME, cpt_method.lower()),
     )
+    technical_rows = technical_sheet_rows(evaluation_root, model_keys, profile_names)
+    if exclude_base:
+        technical_rows = [row for row in technical_rows if row.get('training_method') != 'base']
     write_technical_sheet(
         technical_sheet_path,
-        unique_variant_rows(rows),
-        technical_sheet_rows(evaluation_root, model_keys, profile_names),
+        variants,
+        technical_rows,
     )
     print(pretty_csv_path)
     print(benchmark_markdown_path)
     print(language_average_markdown_path)
     print(technical_sheet_path)
-    if has_multiple_model_variants(rows):
+    if exclude_base or has_multiple_model_variants(rows):
         resolved_perplexity_markdown_name = (
             perplexity_markdown_name or default_perplexity_table_name(model_keys)
         )
@@ -3455,7 +3539,7 @@ def main(
             perplexity_markdown_path,
             perplexity_rows,
             perplexity_columns,
-            unique_variant_rows(rows),
+            variants,
         )
         print(perplexity_markdown_path)
     else:
