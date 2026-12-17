@@ -1180,7 +1180,7 @@ def test_analysis_prefers_canonical_result_on_timestamp_tie(tmp_path: Path) -> N
     assert rows[0]["english_copa_acc"] == 0.8
 
 
-def test_single_benchmark_configs_use_the_canonical_suite_path() -> None:
+def test_single_benchmark_configs_use_task_specific_output_paths() -> None:
     matrix = generate_eval_configs.load_yaml(
         "configs/evaluation/gemma4-12_eval_matrix.yaml"
     )
@@ -1203,8 +1203,12 @@ def test_single_benchmark_configs_use_the_canonical_suite_path() -> None:
         "base",
         "lora_r64_C1_kuatia",
     }
-    assert all("single_benchmark" not in config["output_path"] for config in configs)
-    assert all(config["output_path"].endswith("/global_mmlu_lite") for config in configs)
+    assert all(
+        config["output_path"].endswith(
+            "/single_benchmark/guarani_global_mmlu_lite"
+        )
+        for config in configs
+    )
 
 
 def test_merge_rows_rejects_conflicting_metrics() -> None:
