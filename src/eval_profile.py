@@ -6,11 +6,98 @@ from __future__ import annotations
 import click
 import fnmatch
 import os
+import tempfile
 import yaml
 
 from src.eval_config import run_evaluation
 from src import generate_eval_configs
 from typing import Any
+
+
+LANGUAGE_ALIASES = {
+    'english': 'en',
+    'en': 'en',
+    'eng': 'en',
+    'spanish': 'es',
+    'es': 'es',
+    'spa': 'es',
+    'guarani': 'gn',
+    'guaraní': 'gn',
+    'gn': 'gn',
+    'grn': 'gn',
+}
+
+
+def normalize_language(language: str) -> str:
+    """Normalize a language name or code to the evaluation language ID."""
+    normalized = language.strip().lower()
+    try:
+        return LANGUAGE_ALIASES[normalized]
+    except KeyError as exc:
+        raise ValueError(
+            f'Unsupported language {language!r}. Use English (en), '
+            'Spanish (es), or Guarani (gn).'
+        ) from exc
+
+
+def task_matches_language(task_name: str, suite_name: str, language: str) -> bool:
+    """Return whether a configured task is relevant to the selected language."""
+    name = task_name.lower()
+    if suite_name == 'flores_plus':
+        direction_markers = {
+            'en': ('eng_to_', 'to_eng'),
+            'es': ('spa_to_', 'to_spa'),
+            'gn': ('_to_grn', '_to_gn', 'grn_to_', 'gn_to_'),
+        }
+        return any(marker in name for marker in direction_markers[language])
+
+    language_markers = {
+        'en': ('english_', '_en', 'eng_latn', '_eng'),
+        'es': ('spanish_', '_es', 'spa_latn', '_spa', 'spa_to_'),
+        'gn': ('guarani_', 'gn_', '_grn', '_gn', 'grn_to_'),
+    }
+    if any(marker in name for marker in language_markers[language]):
+        return True
+    if any(
+        marker in name
+        for other_language, markers in language_markers.items()
+        if other_language != language
+        for marker in markers
+    ):
+        return False
+
+    suite_languages = {
+        'english_benchmarks': 'en',
+        'spanish_benchmarks': 'es',
+        'guarani_benchmarks': 'gn',
+        'instruction': 'en',
+    }
+    return suite_languages.get(suite_name) == language
+
+
+def filter_config_for_language(
+    config: dict[str, Any], language: str
+) -> dict[str, Any] | None:
+    """Keep the selected language's tasks and isolate their result artifacts."""
+    suite = str((config.get('metadata') or {}).get('suite') or '')
+    tasks = [str(task) for task in config.get('tasks', [])]
+    selected_tasks = [
+        task for task in tasks if task_matches_language(task, suite, language)
+    ]
+    if not selected_tasks:
+        return None
+
+    filtered = dict(config)
+    filtered['tasks'] = selected_tasks
+    overrides = config.get('task_overrides')
+    if isinstance(overrides, dict):
+        filtered['task_overrides'] = {
+            task: value for task, value in overrides.items() if task in selected_tasks
+        }
+    filtered['output_path'] = os.path.join(
+        str(config['output_path']), 'single_language', language
+    )
+    return filtered
 
 
 def list_yaml_files(config_dir: str) -> list[str]:
@@ -50,20 +137,12 @@ def model_config_dirs(profile_dir: str) -> list[str]:
 
 
 
-def refresh_profile_configs(profile: str, model: str | None) -> int:
+def refresh_profile_configs(
+    profile: str, model: str | None, language: str | None = None
+) -> int:
     """Regenerate selected run configs from the current evaluation matrix."""
     profile_dir = os.path.join('configs', 'evaluation', 'generated', profile)
     existing_models = model_config_dirs(profile_dir) if os.path.isdir(profile_dir) else []
-    if model is not None:
-        selected_models = [model]
-    elif len(existing_models) == 1:
-        selected_models = existing_models
-    elif len(existing_models) > 1:
-        raise ValueError(
-            f'Profile {profile} contains multiple model config sets. Specify --model.'
-        )
-    else:
-        selected_models = []
 
     matrix_paths = [
         os.path.join('configs', 'evaluation', name)
@@ -71,17 +150,30 @@ def refresh_profile_configs(profile: str, model: str | None) -> int:
         if name.endswith('_eval_matrix.yaml')
     ]
     matrices = [generate_eval_configs.load_yaml(path) for path in sorted(matrix_paths)]
-    if not selected_models:
-        available_models = [
-            str(matrix.get('model', {}).get('key'))
-            for matrix in matrices
-            if profile in matrix.get('profiles', {})
-        ]
-        if len(available_models) > 1:
-            raise ValueError(
-                f'Profile {profile} has matrices for multiple models. Specify --model.'
-            )
+    available_models = [
+        str(matrix.get('model', {}).get('key'))
+        for matrix in matrices
+        if matrix.get('model', {}).get('key')
+        and profile in matrix.get('profiles', {})
+    ]
+    if model is not None:
+        selected_models = [model]
+    elif language is not None:
         selected_models = available_models
+    elif len(existing_models) == 1:
+        selected_models = existing_models
+    elif len(existing_models) > 1:
+        raise ValueError(
+            f'Profile {profile} contains multiple model config sets. Specify --model '
+            'or --language to run all registered models for one language.'
+        )
+    else:
+        selected_models = available_models
+        if len(selected_models) > 1:
+            raise ValueError(
+                f'Profile {profile} has matrices for multiple models. Specify --model '
+                'or --language to run all registered models for one language.'
+            )
     if not selected_models:
         raise FileNotFoundError(f'No evaluation matrix defines profile {profile}.')
 
@@ -266,6 +358,10 @@ def exist_trained_variant(config_path: str) -> bool | None:
     help='Model key to run inside the generated profile, for example gemma4_12b.',
 )
 @click.option(
+    '--language',
+    help='Run only one language across the profile: English (en), Spanish (es), or Guarani (gn).',
+)
+@click.option(
     '--exclude',
     'exclude_patterns',
     multiple=True,
@@ -275,6 +371,7 @@ def exist_trained_variant(config_path: str) -> bool | None:
 def main(
     profile: str,
     model_key: str | None,
+    language: str | None,
     exclude_patterns: tuple[str, ...],
     resume: bool,
 ) -> None:
@@ -283,15 +380,27 @@ def main(
     Args:
         profile: Generated profile name.
         model_key: Optional model key to run.
+        language: Optional evaluation language to run across registered models.
         exclude_patterns: Config exclusion patterns.
 
     Returns:
         None.
     """
     try:
-        refreshed = refresh_profile_configs(profile, model_key)
+        language_code = normalize_language(language) if language is not None else None
+        refreshed = refresh_profile_configs(profile, model_key, language_code)
         print(f'[done] refreshed {refreshed} config files from the evaluation matrix', flush=True)
-        configs = generated_configs(profile, model_key)
+        if language_code is not None and model_key is None:
+            profile_dir = os.path.join(
+                'configs', 'evaluation', 'generated', profile
+            )
+            configs = [
+                config_path
+                for registered_model in model_config_dirs(profile_dir)
+                for config_path in generated_configs(profile, registered_model)
+            ]
+        else:
+            configs = generated_configs(profile, model_key)
     except Exception as exc:
         raise click.ClickException(str(exc)) from exc
 
@@ -300,15 +409,49 @@ def main(
     if skipped:
         print(f'[skip] excluded {skipped} config(s)', flush=True)
 
-    for config_path in filtered_configs:
-        try:
-            exist_train_model = exist_trained_variant(config_path)
-        except Exception as exc:
-            raise click.ClickException(str(exc)) from exc
+    configs_to_run = filtered_configs
+    with tempfile.TemporaryDirectory(prefix='eval-profile-language-') as temporary_dir:
+        if language_code is not None:
+            configs_to_run = []
+            for index, config_path in enumerate(filtered_configs):
+                try:
+                    config = load_yaml(config_path)
+                    language_config = filter_config_for_language(config, language_code)
+                except Exception as exc:
+                    raise click.ClickException(str(exc)) from exc
+                if language_config is None:
+                    continue
+                language_config_path = os.path.join(
+                    temporary_dir, f'config-{index}.yaml'
+                )
+                with open(language_config_path, 'w', encoding='utf-8') as handle:
+                    yaml.safe_dump(
+                        language_config,
+                        handle,
+                        sort_keys=False,
+                        allow_unicode=True,
+                    )
+                configs_to_run.append(language_config_path)
+            if not configs_to_run:
+                raise click.ClickException(
+                    f'No evaluation tasks are configured for language {language_code} '
+                    f'in profile {profile}.'
+                )
+            print(
+                f'[filter] {language_code}: selected {len(configs_to_run)} '
+                'model-suite configs',
+                flush=True,
+            )
 
-        if exist_train_model is not False:
-            print(f'[run] {config_path}', flush=True)
-            run_evaluation(config_path, resume=resume)
+        for config_path in configs_to_run:
+            try:
+                exist_train_model = exist_trained_variant(config_path)
+            except Exception as exc:
+                raise click.ClickException(str(exc)) from exc
+
+            if exist_train_model is not False:
+                print(f'[run] {config_path}', flush=True)
+                run_evaluation(config_path, resume=resume)
 
 
 if __name__ == '__main__':

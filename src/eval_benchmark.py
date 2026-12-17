@@ -234,6 +234,14 @@ def build_run_configs(
 
         config = dict(config)
         config["tasks"] = [task_name]
+        # A single-benchmark run must not reuse the suite directory: the
+        # evaluation runner starts fresh runs by clearing prior task results
+        # and samples from its output path. Keep the one-task artifact beside
+        # the suite artifact so the analyzer can select the newest result per
+        # task while preserving every other task from the suite run.
+        config["output_path"] = os.path.join(
+            str(config["output_path"]), "single_benchmark", task_name
+        )
         task_overrides = dict(config.get("task_overrides", {}))
         task_override = dict(task_overrides.get(task_name, {}))
         task_override["metrics"] = selected_metrics
