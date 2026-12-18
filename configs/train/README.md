@@ -27,6 +27,10 @@ rank-derived alpha multiplier, dropout, learning rate, and gradient accumulation
 - `profiles`: named experiment sets, usually `smoke` for a short validation run 
 and `experiments` for the full grid.
 
+Experiment profiles use epoch-end evaluation and checkpoint saving, with early stopping
+after two evaluations without lower validation loss. They load the best `eval_loss`
+checkpoint at the end. Smoke profiles keep their explicit step-based save override.
+
 At minimum, update the model-specific fields:
 
 ```yaml
@@ -87,6 +91,12 @@ profiles:
       - 128
       - 256
       - 512
+    overrides:
+      early_stopping_steps: 2
+      load_best_model_at_end: true
+      metric_for_best_model: eval_loss
+      greater_is_better: false
+      save_strategy: epoch
 ```
 
 Generate configs from the new matrix:

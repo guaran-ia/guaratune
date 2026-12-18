@@ -30,7 +30,6 @@ defaults:
     save_only_model: false
     report_to: wandb
     logging_steps: 10
-    save_steps: 500
     save_total_limit: 3
     per_device_train_batch_size: 1
     optim: adamw_torch
@@ -97,3 +96,9 @@ profiles:
       - 128
       - 256
       - 512
+    overrides:
+      early_stopping_steps: 2
+      load_best_model_at_end: true
+      metric_for_best_model: eval_loss
+      greater_is_better: false
+      save_strategy: epoch
