@@ -148,13 +148,44 @@ def model_config_dirs(profile_dir: str) -> list[str]:
     return sorted(models)
 
 
+def registered_models_for_profile(profile: str) -> list[str]:
+    """Return model keys whose evaluation matrices define the profile."""
+    matrix_dir = 'configs/evaluation'
+    matrix_paths = sorted(
+        os.path.join(matrix_dir, name)
+        for name in os.listdir(matrix_dir)
+        if name.endswith('_eval_matrix.yaml')
+    )
+    model_keys = set()
+    for path in matrix_paths:
+        matrix = generate_eval_configs.load_yaml(path)
+        model = matrix.get('model')
+        if (
+            isinstance(model, dict)
+            and model.get('key')
+            and profile in matrix.get('profiles', {})
+        ):
+            model_keys.add(str(model['key']))
+
+    return sorted(model_keys)
+
+
 
 def refresh_profile_configs(
     profile: str, model: str | None, language: str | None = None
 ) -> int:
     """Regenerate selected run configs from the current evaluation matrix."""
     profile_dir = os.path.join('configs', 'evaluation', 'generated', profile)
-    existing_models = model_config_dirs(profile_dir) if os.path.isdir(profile_dir) else []
+    available_models = registered_models_for_profile(profile)
+    existing_models = (
+        [
+            model_key
+            for model_key in model_config_dirs(profile_dir)
+            if model_key in available_models
+        ]
+        if os.path.isdir(profile_dir)
+        else []
+    )
 
     matrix_paths = [
         os.path.join('configs', 'evaluation', name)
@@ -162,12 +193,6 @@ def refresh_profile_configs(
         if name.endswith('_eval_matrix.yaml')
     ]
     matrices = [generate_eval_configs.load_yaml(path) for path in sorted(matrix_paths)]
-    available_models = [
-        str(matrix.get('model', {}).get('key'))
-        for matrix in matrices
-        if matrix.get('model', {}).get('key')
-        and profile in matrix.get('profiles', {})
-    ]
     if model is not None:
         selected_models = [model]
     elif language is not None:
@@ -408,7 +433,8 @@ def main(
             )
             configs = [
                 config_path
-                for registered_model in model_config_dirs(profile_dir)
+                for registered_model in registered_models_for_profile(profile)
+                if os.path.isdir(os.path.join(profile_dir, registered_model))
                 for config_path in generated_configs(profile, registered_model)
             ]
         else:
