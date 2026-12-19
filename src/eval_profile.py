@@ -51,6 +51,18 @@ def task_matches_language(task_name: str, suite_name: str, language: str) -> boo
         }
         return any(marker in name for marker in direction_markers[language])
 
+    # Prefer an explicit language prefix over language markers elsewhere in the
+    # name. Corpus identifiers can contain language-like suffixes (for example,
+    # ``_es20``) without changing the task's language.
+    language_prefixes = {
+        'en': ('english_', 'en_', 'eng_'),
+        'es': ('spanish_', 'es_', 'spa_'),
+        'gn': ('guarani_', 'gn_', 'grn_'),
+    }
+    for task_language, prefixes in language_prefixes.items():
+        if name.startswith(prefixes):
+            return task_language == language
+
     language_markers = {
         'en': ('english_', '_en', 'eng_latn', '_eng'),
         'es': ('spanish_', '_es', 'spa_latn', '_spa', 'spa_to_'),
