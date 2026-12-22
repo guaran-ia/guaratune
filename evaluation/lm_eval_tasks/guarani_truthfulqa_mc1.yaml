@@ -1,6 +1,6 @@
 task: guarani_truthfulqa_mc1
 dataset_path: guaran-ia/gn-truthfulqa
-dataset_name: multiple_choice
+dataset_name: default
 training_split: train
 validation_split: validation
 test_split: validation

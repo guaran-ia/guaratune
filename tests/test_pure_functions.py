@@ -1782,7 +1782,7 @@ def test_guarani_truthfulqa_task_is_added_to_all_evaluation_matrices() -> None:
         "evaluation/lm_eval_tasks/guarani_truthfulqa_mc1.yaml"
     )
     assert task["dataset_path"] == "guaran-ia/gn-truthfulqa"
-    assert task["dataset_name"] == "multiple_choice"
+    assert task["dataset_name"] == "default"
     assert task["training_split"] == "train"
     assert task["test_split"] == "validation"
     assert task["doc_to_choice"] == "{{mc1_targets.choices}}"
