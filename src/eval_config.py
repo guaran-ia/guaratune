@@ -1171,10 +1171,14 @@ def resolve_task_specs_for_evaluation(
                 {
                     key: value
                     for key, value in task_spec.items()
-                    if key != 'task'
+                    if key not in {'task', 'metrics'}
                 }
                 if isinstance(task_spec, dict)
-                else overrides
+                else {
+                    key: value
+                    for key, value in overrides.items()
+                    if key != 'metrics'
+                }
             )
             task = _load_guarani_truthfulqa_task(
                 task_manager,
