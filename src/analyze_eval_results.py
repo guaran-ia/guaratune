@@ -44,6 +44,9 @@ DATASET_CONFIGURATION_NOTES = (
 IGNORED_METRIC_NAMES = (
     'sample_len',
 )
+IGNORED_METRIC_FILTERS = frozenset({
+    ('exact_match', 'remove_whitespace'),
+})
 LOWER_IS_BETTER_TOKENS = (
     'perplexity',
     'bits_per_byte',
@@ -68,9 +71,9 @@ BENCHMARK_SCORE_SPECS = (
         'scale': 100.0,
     },
     {
-        'label': 'MGSM GN (exact_match)',
+        'label': 'MGSM GN (exact match; flexible extract)',
         'languages': ('gn',),
-        'metrics': ('guarani_mgsm_direct_exact_match',),
+        'metrics': ('guarani_mgsm_direct_exact_match_flexible_extract',),
         'scale': 100.0,
     },
     {
@@ -280,9 +283,9 @@ BENCHMARK_SCORE_SPECS = (
         'scale': 100.0,
     },
     {
-        'label': 'MGSM EN (exact_match)',
+        'label': 'MGSM EN (exact match; flexible extract)',
         'languages': ('en',),
-        'metrics': ('mgsm_direct_en_exact_match',),
+        'metrics': ('mgsm_direct_en_exact_match_flexible_extract',),
         'scale': 100.0,
     },
     {
@@ -374,11 +377,11 @@ BENCHMARK_SCORE_SPECS = (
         'scale': 100.0,
     },
     {
-        'label': 'MGSM ES (exact_match)',
+        'label': 'MGSM ES (exact match; flexible extract)',
         'languages': ('es',),
         'metrics': (
-            'mgsm_direct_es_spanish_bench_exact_match',
-            'mgsm_direct_es_exact_match',
+            'mgsm_direct_es_spanish_bench_exact_match_flexible_extract',
+            'mgsm_direct_es_exact_match_flexible_extract',
         ),
         'scale': 100.0,
     },
@@ -449,14 +452,21 @@ def is_metric_key(key: str, value: Any) -> bool:
     if not is_number(value):
         return False
 
-    if clean_metric_name(key) in IGNORED_METRIC_NAMES:
+    metric_base, separator, filter_name = key.partition(',')
+    metric_base = metric_base.removesuffix('_stderr')
+    filter_name = filter_name.removesuffix('_stderr') if separator else ''
+    if (metric_base, filter_name) in IGNORED_METRIC_FILTERS:
+        return False
+
+    base_metric_name = key.split(',', 1)[0].removesuffix('_stderr')
+    if base_metric_name in IGNORED_METRIC_NAMES:
         return False
 
     return True
 
 
 def clean_metric_name(metric_name: str) -> str:
-    """Normalize an lm-eval metric name for table columns.
+    """Normalize an lm-eval metric and retain meaningful filter identity.
 
     Args:
         metric_name: Raw lm-eval metric name.
@@ -464,7 +474,23 @@ def clean_metric_name(metric_name: str) -> str:
     Returns:
         Clean metric name.
     """
-    return metric_name.split(',', 1)[0]
+    metric_base, separator, filter_name = metric_name.partition(',')
+    if not separator:
+        return metric_name
+
+    stderr_suffix = ''
+    if metric_base.endswith('_stderr'):
+        metric_base = metric_base.removesuffix('_stderr')
+        stderr_suffix = '_stderr'
+    elif filter_name.endswith('_stderr'):
+        filter_name = filter_name.removesuffix('_stderr')
+        stderr_suffix = '_stderr'
+
+    if not filter_name or filter_name == 'none':
+        return f'{metric_base}{stderr_suffix}'
+
+    filter_slug = re.sub(r'[^a-z0-9]+', '_', filter_name.lower()).strip('_')
+    return f'{metric_base}_{filter_slug}{stderr_suffix}'
 
 
 def task_suffix(task_name: str) -> str:
@@ -1341,8 +1367,23 @@ def report_metric_language(metric: str) -> str:
 
 def report_metric_label(metric: str) -> str:
     """Create a concise metric label with its language code."""
+    filter_label = ''
+    stderr_suffix = ''
+    metric_base = metric
+    if metric_base.endswith('_stderr'):
+        metric_base = metric_base.removesuffix('_stderr')
+        stderr_suffix = '_stderr'
+    for filter_suffix, display_name in (
+        ('_flexible_extract', 'flexible extract'),
+        ('_remove_whitespace', 'remove whitespace'),
+    ):
+        if metric_base.endswith(filter_suffix):
+            metric_base = metric_base.removesuffix(filter_suffix)
+            filter_label = f' ({display_name})'
+            break
+
     language = report_metric_language(metric)
-    label = metric
+    label = metric_base
     for prefix in ('guarani_', 'english_', 'spanish_'):
         if label.startswith(prefix):
             label = label.removeprefix(prefix)
@@ -1369,7 +1410,7 @@ def report_metric_label(metric: str) -> str:
         label = label.rstrip('_')
         label = f'{language}_{label}'
 
-    return label
+    return f'{label}{filter_label}{stderr_suffix}'
 
 
 def report_metric_sort_key(metric: str) -> tuple[int, str]:
@@ -1530,6 +1571,11 @@ def metric_meaning(metric: str) -> str:
         return 'Bits per byte; lower is better.'
     if 'chrf' in lowered:
         return 'Character n-gram F-score; higher is better.'
+    if 'exact_match_flexible_extract' in lowered:
+        return (
+            'Exact-match accuracy after flexible numeric-answer extraction; '
+            'higher is better.'
+        )
     if 'bleu' in lowered:
         return 'BLEU translation score; higher is better.'
     if 'acc_norm' in lowered:

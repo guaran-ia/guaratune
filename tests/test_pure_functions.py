@@ -1532,14 +1532,14 @@ def test_language_average_standard_error_propagates_available_metrics() -> None:
     row = {
         "global_mmlu_lite_acc": 0.5,
         "global_mmlu_lite_acc_stderr": 0.01,
-        "guarani_mgsm_direct_exact_match": 0.6,
-        "guarani_mgsm_direct_exact_match_stderr": 0.02,
+        "guarani_mgsm_direct_exact_match_flexible_extract": 0.6,
+        "guarani_mgsm_direct_exact_match_flexible_extract_stderr": 0.02,
     }
     assert analyze_eval_results.language_average_standard_error(row, "gn") == pytest.approx(
         (1**2 + 2**2) ** 0.5 / 2
     )
     assert analyze_eval_results.language_average_standard_error(
-        row | {"guarani_mgsm_direct_exact_match_stderr": "N/A"}, "gn"
+        row | {"guarani_mgsm_direct_exact_match_flexible_extract_stderr": "N/A"}, "gn"
     ) is None
     average_rows, columns = analyze_eval_results.language_average_table([row])
     assert average_rows[0]["guarani_average_stderr"] == pytest.approx(
