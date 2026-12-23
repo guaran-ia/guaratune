@@ -120,7 +120,7 @@ suites:
     task_overrides:
       guarani_mgsm_direct:
         metrics: [exact_match]
-        num_fewshot: 5
+        num_fewshot: 8
         fewshot_split: train
         test_split: test
       guarani_wnli:
