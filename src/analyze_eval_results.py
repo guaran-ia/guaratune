@@ -77,12 +77,6 @@ BENCHMARK_SCORE_SPECS = (
         'scale': 100.0,
     },
     {
-        'label': 'MGSM GN (exact match; flexible extract)',
-        'languages': ('gn',),
-        'metrics': ('guarani_mgsm_direct_exact_match_flexible_extract',),
-        'scale': 100.0,
-    },
-    {
         'label': 'WNLI GN (acc)',
         'languages': ('gn',),
         'metrics': ('guarani_wnli_acc',),
@@ -295,12 +289,6 @@ BENCHMARK_SCORE_SPECS = (
         'scale': 100.0,
     },
     {
-        'label': 'MGSM EN (exact match; flexible extract)',
-        'languages': ('en',),
-        'metrics': ('mgsm_direct_en_exact_match_flexible_extract',),
-        'scale': 100.0,
-    },
-    {
         'label': 'BBH EN (exact_match)',
         'languages': ('en',),
         'metrics': ('bbh_exact_match',),
@@ -392,15 +380,6 @@ BENCHMARK_SCORE_SPECS = (
         'label': 'MGSM ES (CoT, numerical accuracy)',
         'languages': ('es',),
         'metrics': ('spanish_mgsm_cot_exact_match',),
-        'scale': 100.0,
-    },
-    {
-        'label': 'MGSM ES (exact match; flexible extract)',
-        'languages': ('es',),
-        'metrics': (
-            'mgsm_direct_es_spanish_bench_exact_match_flexible_extract',
-            'mgsm_direct_es_exact_match_flexible_extract',
-        ),
         'scale': 100.0,
     },
     {
@@ -1145,7 +1124,7 @@ def metric_columns(rows: list[dict[str, Any]]) -> list[str]:
         columns.update(
             column
             for column in row.keys()
-            if column not in IDENTITY_COLUMNS
+            if column not in IDENTITY_COLUMNS and "mgsm_direct" not in column.lower()
         )
 
     return sorted(columns)
@@ -3008,6 +2987,8 @@ def technical_sheet_rows(
             continue
 
         for task_name, task_metrics in results.items():
+            if "mgsm_direct" in task_name.lower():
+                continue
             config = configs.get(task_name)
             if not isinstance(config, dict) or not isinstance(task_metrics, dict):
                 continue
