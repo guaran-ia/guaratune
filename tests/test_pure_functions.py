@@ -1700,7 +1700,7 @@ def test_new_guarani_tasks_use_distinct_fewshot_and_scored_splits() -> None:
         "evaluation/lm_eval_tasks/guarani_global_mmlu_lite.yaml"
     )
     mgsm = eval_config.load_lm_eval_task_yaml(
-        "evaluation/lm_eval_tasks/guarani_mgsm_direct.yaml"
+        "evaluation/lm_eval_tasks/guarani_mgsm_cot.yaml"
     )
     wnli = eval_config.load_lm_eval_task_yaml(
         "evaluation/lm_eval_tasks/guarani_wnli.yaml"
@@ -1715,14 +1715,14 @@ def test_new_guarani_tasks_use_distinct_fewshot_and_scored_splits() -> None:
         )
         suite = matrix["suites"]["guarani_benchmarks"]
         assert suite["tasks"] == [
-            "guarani_mgsm_direct",
+            "guarani_mgsm_cot",
             "guarani_wnli",
             "guarani_piqa",
             "guarani_truthfulqa_mc1",
         ]
-        assert suite["task_overrides"]["guarani_mgsm_direct"] == {
+        assert suite["task_overrides"]["guarani_mgsm_cot"] == {
             "metrics": ["exact_match"],
-            "num_fewshot": 5,
+            "num_fewshot": 8,
             "fewshot_split": "train",
             "test_split": "test",
         }
@@ -2078,3 +2078,49 @@ def test_spanish_wnli_uses_csv_files_instead_of_dataset_script() -> None:
     )
     assert task["output_type"] == "multiple_choice"
     assert task["metric_list"][0]["metric"] == "acc"
+
+
+def test_mgsm_cot_across_languages() -> None:
+    for path in Path("configs/evaluation").glob("*_eval_matrix.yaml"):
+        suites = generate_eval_configs.load_yaml(str(path))["suites"]
+        for language, name in (
+            ("guarani", "guarani_mgsm_cot"),
+            ("english", "english_mgsm_cot"),
+            ("spanish", "spanish_mgsm_cot"),
+        ):
+            suite = suites[f"{language}_benchmarks"]
+            assert [t for t in suite["tasks"] if "mgsm" in t] == [name]
+            task = eval_config.load_lm_eval_task_yaml(f"evaluation/lm_eval_tasks/{name}.yaml")
+            assert task["doc_to_target"] == "utils.mgsm_target"
+            assert task["process_results"] == "utils.mgsm_results"
+            assert task["num_fewshot"] == 8
+            assert task["generation_kwargs"]["do_sample"] is False
+            settings = suite["task_overrides"][name]
+            assert settings["num_fewshot"] == 8
+            assert settings["fewshot_split"] == "train"
+            assert settings.get("test_split", "test") == "test"
+            assert settings["metrics"] == ["exact_match"]
+
+
+def test_mgsm_cot_targets() -> None:
+    from evaluation.lm_eval_tasks import utils
+
+    for prefix in ("Step-by-Step Answer:", "Respuesta paso a paso:"):
+        assert utils.mgsm_target({"answer": prefix + " 2 + 2 = 4."}) == "2 + 2 = 4."
+    assert utils.mgsm_target({"answer_number": 4}) == "4"
+
+
+def test_mgsm_numerical_scoring() -> None:
+    from evaluation.lm_eval_tasks.utils import mgsm_results
+
+    for response, target, expected in [
+        ("The answer is $243.00.", 243, 1),
+        ("La respuesta es 27.000 dólares.", 27000, 1),
+        ("−20.", 20, 0),
+        ("0,5", 5, 0),
+        ("La respuesta es 9,00. (2 pasos)", 9, 1),
+        ("$1,234.00", 1234, 1),
+        ("16.50", 16, 0),
+        ("", 0, 0),
+    ]:
+        assert mgsm_results({"answer_number": target}, [response]) == {"exact_match": expected}

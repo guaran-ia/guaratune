@@ -113,12 +113,12 @@ suites:
 
   guarani_benchmarks:
     tasks:
-      - guarani_mgsm_direct
+      - guarani_mgsm_cot
       - guarani_wnli
       - guarani_piqa
       - guarani_truthfulqa_mc1
     task_overrides:
-      guarani_mgsm_direct:
+      guarani_mgsm_cot:
         metrics: [exact_match]
         num_fewshot: 8
         fewshot_split: train
@@ -158,7 +158,7 @@ suites:
       - global_piqa_nonparallel_cloze_eng_latn
       - hellaswag
       - xstorycloze_en
-      - mgsm_direct_en
+      - english_mgsm_cot
       - gpqa_main_n_shot
       - truthfulqa-multi_mc1_en
       - english_wnli
@@ -185,7 +185,7 @@ suites:
         metrics: [acc]
         num_fewshot: 5
         fewshot_split: train
-      mgsm_direct_en:
+      english_mgsm_cot:
         metrics: [exact_match]
         num_fewshot: 8
         fewshot_split: train
@@ -217,7 +217,7 @@ suites:
       - copa_es
       - xstorycloze_es
       - truthfulqa_es_mc1
-      - mgsm_direct_es_spanish_bench
+      - spanish_mgsm_cot
       - spanish_gpqa_main
       - wnli_es
     task_overrides:
@@ -249,7 +249,7 @@ suites:
         metrics: [acc]
         num_fewshot: 6
         fewshot_split: val
-      mgsm_direct_es_spanish_bench:
+      spanish_mgsm_cot:
         metrics: [exact_match]
         num_fewshot: 8
         fewshot_split: train

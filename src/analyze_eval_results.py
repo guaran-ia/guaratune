@@ -71,6 +71,12 @@ BENCHMARK_SCORE_SPECS = (
         'scale': 100.0,
     },
     {
+        'label': 'MGSM GN (CoT, numerical accuracy)',
+        'languages': ('gn',),
+        'metrics': ('guarani_mgsm_cot_exact_match',),
+        'scale': 100.0,
+    },
+    {
         'label': 'MGSM GN (exact match; flexible extract)',
         'languages': ('gn',),
         'metrics': ('guarani_mgsm_direct_exact_match_flexible_extract',),
@@ -283,6 +289,12 @@ BENCHMARK_SCORE_SPECS = (
         'scale': 100.0,
     },
     {
+        'label': 'MGSM EN (CoT, numerical accuracy)',
+        'languages': ('en',),
+        'metrics': ('english_mgsm_cot_exact_match',),
+        'scale': 100.0,
+    },
+    {
         'label': 'MGSM EN (exact match; flexible extract)',
         'languages': ('en',),
         'metrics': ('mgsm_direct_en_exact_match_flexible_extract',),
@@ -374,6 +386,12 @@ BENCHMARK_SCORE_SPECS = (
         'label': 'XNLI ES (acc)',
         'languages': ('es',),
         'metrics': ('xnli_es_acc', 'xnli_es_spanish_bench_acc'),
+        'scale': 100.0,
+    },
+    {
+        'label': 'MGSM ES (CoT, numerical accuracy)',
+        'languages': ('es',),
+        'metrics': ('spanish_mgsm_cot_exact_match',),
         'scale': 100.0,
     },
     {
@@ -1532,6 +1550,7 @@ def benchmark_name_for_metric(metric: str) -> str:
         'xnli': 'XNLI',
         'xstorycloze': 'XStoryCloze',
         'mgsm_direct': 'MGSM',
+        'mgsm_cot': 'MGSM CoT',
         'gpqa_main': 'GPQA Main',
         'gpqa_main_n_shot': 'GPQA Main',
         'gpqa_diamond_zeroshot': 'GPQA Diamond',

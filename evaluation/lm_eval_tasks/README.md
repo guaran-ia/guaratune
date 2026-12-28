@@ -130,3 +130,24 @@ in the matrix to decide which profiles and variant kinds receive those tasks.
 Tasks that execute code, such as HumanEval, require `confirm_run_unsafe_code: true` 
 in the suite or generated config. Keep that option off for normal multiple-choice, 
 QA, translation, and perplexity tasks.
+
+## Comparing MGSM across languages
+
+All five matrices select only `english_mgsm_cot`, `spanish_mgsm_cot` and
+`guarani_mgsm_cot` for MGSM. Direct remains available separately. Each CoT
+task uses eight worked examples and 250 test questions.
+English and Spanish demonstrate solutions in their own languages. The
+translated Guarani dataset retains English solutions.
+
+For CoT, the runner uses greedy decoding and raises the backend safety ceiling from
+256 to 2,048 tokens for these tasks. Running a YAML directly outside the
+runner uses the backend default. With sample logging and a tokenizer, inspect
+`response_tokens_estimate` and `possible_truncation` in samples.json. These
+estimates use decoded text and cannot establish the exact stop reason.
+
+Only numerical accuracy counts. The scorer prefers an explicit final answer
+and otherwise uses the last number. It preserves signs, accepts decimal commas
+and points, and treats groups of three following a nonzero integer as thousands
+separators. This convention can misread ambiguous decimals such as 1.234.
+Direct scores remain separate in reports. Regenerate old configs before running
+the new tasks and use fresh output paths for comparisons.

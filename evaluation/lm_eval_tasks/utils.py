@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 import string
+from decimal import Decimal
 
 from typing import TYPE_CHECKING, Any
 
@@ -717,3 +718,46 @@ def aggregate_chrf_plus_plus(items: list[tuple[str, str]]) -> float:
     references = [reference for reference, _ in items]
     predictions = [prediction for _, prediction in items]
     return sacrebleu.corpus_chrf(predictions, [references], word_order=2).score
+
+
+def mgsm_target(doc: dict[str, Any]) -> str:
+    """Use the supplied worked solution for demonstrations and the number for tests."""
+    answer = doc.get('answer')
+    if answer:
+        return re.sub(
+            r'^(?:Step-by-Step Answer|Respuesta paso a paso):\s*',
+            '', answer.strip(), flags=re.IGNORECASE,
+        )
+    return str(doc['answer_number'])
+
+
+_MGSM_NUMBER = re.compile(r'[+−-]?(?:[$€£]\s*)?\d+(?:[.,]\d+)*')
+_MGSM_FINAL = re.compile(
+    r'(?:the (?:final )?answer is|la respuesta (?:final )?es|'
+    r'(?:ñe)?mbohovái ha[’\x27]e|####)\s*[:=* ]*(' + _MGSM_NUMBER.pattern + ')',
+    re.IGNORECASE,
+)
+
+
+def mgsm_number(response: str) -> Decimal | None:
+    """Prefer a stated answer, falling back to the last number in any language."""
+    answers = _MGSM_FINAL.findall(response)
+    numbers = answers or _MGSM_NUMBER.findall(response)
+    if not numbers:
+        return None
+    value = re.sub(r'[$€£\s]', '', numbers[-1]).replace('−', '-')
+    # MGSM targets are integers. Treat groups of three as thousands unless
+    # the integer part is zero, and accept either locale's decimal separator.
+    if re.fullmatch(r'[+-]?[1-9]\d{0,2}([.,])\d{3}(?:\1\d{3})*', value):
+        value = value.replace(',', '').replace('.', '')
+    elif ',' in value and '.' in value:
+        grouping = ',' if value.rfind('.') > value.rfind(',') else '.'
+        value = value.replace(grouping, '')
+    value = value.replace(',', '.')
+    return Decimal(value) if value.count('.') <= 1 else None
+
+
+def mgsm_results(doc: dict[str, Any], results: list[str]) -> dict[str, float]:
+    """Compare the final numerical prediction with the reference, preserving signs."""
+    prediction = mgsm_number(results[0])
+    return {'exact_match': float(prediction == Decimal(str(doc['answer_number'])))}

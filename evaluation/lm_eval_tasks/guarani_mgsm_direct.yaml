@@ -10,7 +10,7 @@ training_split: train
 output_type: generate_until
 target_delimiter: ""
 doc_to_text: '{% if answer is not none %}{{question+"\nMbohovái:"}}{% else %}{{"Porandu: "+question+"\nMbohovái:"}}{% endif %}'
-doc_to_target: '{% if answer is not none %}{{answer[19:]}}{% else %}{{answer_number|string}}{% endif %}'
+doc_to_target: '{{answer_number|string}}'
 generation_kwargs:
   until:
     - 'Porandu:'
@@ -36,4 +36,4 @@ metric_list:
     ignore_case: true
     ignore_punctuation: true
 metadata:
-  version: 1.0
+  version: 2.0

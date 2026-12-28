@@ -1,0 +1,29 @@
+task: guarani_mgsm_cot
+dataset_path: json
+dataset_name: null
+dataset_kwargs:
+  data_files:
+    train: data/evaluation/mgsm/mgsm_train_english2gug_microsoft_translated.jsonl
+    test: data/evaluation/mgsm/mgsm_test_english2gug_microsoft_translated.jsonl
+test_split: test
+training_split: train
+fewshot_split: train
+num_fewshot: 8
+output_type: generate_until
+target_delimiter: " "
+doc_to_text: '{% if not question.startswith("Porandu:") %}Porandu: {% endif %}{{question}}{{"\n"}}Mbohovái:'
+doc_to_target: !function utils.mgsm_target
+generation_kwargs:
+  until:
+    - "Porandu:"
+    - </s>
+    - <|im_end|>
+  do_sample: false
+  temperature: 0.0
+process_results: !function utils.mgsm_results
+metric_list:
+  - metric: exact_match
+    aggregation: mean
+    higher_is_better: true
+metadata:
+  version: 1.0

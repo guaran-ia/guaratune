@@ -19,15 +19,19 @@ from src.train_config import DEFAULT_SECRET_ENV_FILE, load_env_file, normalize_h
 from typing import Any
 
 
+MGSM_COT_TASKS = {'guarani_mgsm_cot', 'english_mgsm_cot', 'spanish_mgsm_cot'}
+
 # Local JSONL versions are used when present; otherwise these tasks load the
 # equivalent Guarani dataset directly through the Hugging Face datasets loader.
 HUGGING_FACE_EVALUATION_FALLBACKS = {
     'guarani_mgsm_direct': 'guaran-ia/gn-mgsm',
+    'guarani_mgsm_cot': 'guaran-ia/gn-mgsm',
     'guarani_global_mmlu_lite': 'guaran-ia/gn-global-mmlu-lite',
     'guarani_wnli': 'guaran-ia/gn-wnli',
 }
 HUGGING_FACE_EVALUATION_FALLBACK_TEST_SPLITS = {
     'guarani_mgsm_direct': 'test',
+    'guarani_mgsm_cot': 'test',
     'guarani_global_mmlu_lite': 'test',
     'guarani_wnli': 'dev',
 }
@@ -496,6 +500,20 @@ def _merge_task_artifacts(
         )
     merged['date'] = completed_at
     return merged
+
+
+def _record_mgsm_lengths(results: dict, task_name: str, model: Any) -> None:
+    """Flag possible truncation using re-tokenized completions when samples exist."""
+    samples = (results.get('samples') or {}).get(task_name, [])
+    tokenizer = getattr(model, 'tokenizer', None)
+    if not samples or tokenizer is None:
+        return
+    limit = results['configs'][task_name]['generation_kwargs']['max_gen_toks']
+    for sample in samples:
+        text = sample['resps'][0][0]
+        size = len(tokenizer.encode(text, add_special_tokens=False))
+        sample['response_tokens_estimate'] = size
+        sample['possible_truncation'] = size >= limit
 
 
 def write_results(
@@ -1195,6 +1213,11 @@ def resolve_task_specs_for_evaluation(
             )
         else:
             task = task_manager.load(task_spec)['tasks'][task_name]
+        if task_name in MGSM_COT_TASKS:
+            # The HF backend otherwise truncates worked solutions at 256 tokens.
+            generation = dict(task.config.generation_kwargs)
+            generation.setdefault('max_gen_toks', 2048)
+            task.set_config('generation_kwargs', generation)
         if 'num_fewshot' in overrides:
             task.set_config('num_fewshot', overrides['num_fewshot'])
         if 'test_split' in overrides:
@@ -1505,6 +1528,8 @@ def do_run_evaluation(config: dict[str, Any], *, resume: bool = False) -> None:
                 metadata=config.get('metadata'),
             )
             if results is not None:
+                if task_name in MGSM_COT_TASKS:
+                    _record_mgsm_lengths(results, task_name, model_instance)
                 write_results(
                     output_path,
                     results,
