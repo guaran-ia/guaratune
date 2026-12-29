@@ -926,6 +926,7 @@ def test_evaluation_resumes_after_failed_task_in_configured_order(
     config = {
         "model": "hf",
         "model_args": {"pretrained": "model/path"},
+        "metadata": {"suite": "global_mmlu_lite"},
         "tasks": task_names,
         "output_path": str(tmp_path / "results"),
         "seed": 7,
@@ -962,16 +963,21 @@ def test_evaluation_resumes_after_failed_task_in_configured_order(
     with pytest.raises(RuntimeError, match="temporary failure"):
         eval_config.do_run_evaluation(config)
 
-    result_path = Path(config["output_path"]) / "results.json"
-    interrupted = json.loads(result_path.read_text(encoding="utf-8"))
-    states = interrupted["guarania_evaluation"]["task_runs"]
-    assert states[task_names[0]]["status"] == "complete"
-    assert states[task_names[1]]["status"] == "failed"
-    assert states[task_names[2]]["status"] == "pending"
+    result_paths = [
+        Path(eval_config.task_result_output_path(config, task)) / "results.json"
+        for task in task_names
+    ]
+    states = [
+        json.loads(path.read_text(encoding="utf-8"))["guarania_evaluation"]["task_runs"][task]
+        for path, task in zip(result_paths[:2], task_names[:2])
+    ]
+    assert states[0]["status"] == "complete"
+    assert states[1]["status"] == "failed"
+    assert not result_paths[2].exists()
     assert [name for name, _ in calls] == task_names[:2]
 
     eval_config.do_run_evaluation(config, resume=True)
-    completed = json.loads(result_path.read_text(encoding="utf-8"))
+    completed = [json.loads(path.read_text(encoding="utf-8")) for path in result_paths]
     assert [name for name, _ in calls] == [
         task_names[0], task_names[1], *task_names[1:]
     ]
@@ -979,12 +985,64 @@ def test_evaluation_resumes_after_failed_task_in_configured_order(
     assert len(model_instances) == 2  # one model construction per invocation
     assert calls[0][1] is calls[1][1]
     assert calls[2][1] is calls[3][1]
-    assert completed["guarania_evaluation"]["status"] == "complete"
     assert all(
-        completed["guarania_evaluation"]["task_runs"][name]["status"] == "complete"
-        for name in task_names
+        item["guarania_evaluation"]["task_runs"][task]["status"] == "complete"
+        for item, task in zip(completed, task_names)
     )
-    assert list(completed["results"]) == task_names
+    assert [next(iter(item["results"])) for item in completed] == task_names
+
+
+def test_benchmark_task_results_and_samples_are_isolated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_names = ["guarani_global_mmlu_lite", "spanish_global_mmlu_lite"]
+    config = {
+        "model": "hf",
+        "model_args": {"pretrained": "model/path"},
+        "metadata": {
+            "profile": "experiments",
+            "model_key": "gemma4_4b",
+            "variant": "base",
+            "suite": "global_mmlu_lite",
+        },
+        "tasks": task_names,
+        "output_path": str(tmp_path / "evaluation" / "experiments" / "gemma4_4b" / "base" / "global_mmlu_lite"),
+    }
+    monkeypatch.setattr(eval_config, "TaskManager", lambda **kwargs: object())
+    monkeypatch.setattr(eval_config, "available_tasks", lambda _: (config["tasks"], []))
+    monkeypatch.setattr(
+        eval_config,
+        "resolve_task_specs_for_evaluation",
+        lambda names, *_args, **_kwargs: names,
+    )
+    monkeypatch.setattr(eval_config, "create_lm_instance", lambda _: object())
+
+    def fake_evaluate(*, tasks, **kwargs):
+        task_name = tasks[0]
+        return {
+            "results": {task_name: {"acc,none": 0.5}},
+            "groups": {},
+            "samples": {task_name: [{"task": task_name}]},
+        }
+
+    monkeypatch.setattr(
+        eval_config, "lm_eval", SimpleNamespace(simple_evaluate=fake_evaluate)
+    )
+    eval_config.do_run_evaluation(config)
+
+    output_paths = [
+        Path(eval_config.task_result_output_path(config, task)) for task in task_names
+    ]
+    for task_name, output_path in zip(task_names, output_paths):
+        results = json.loads((output_path / "results.json").read_text(encoding="utf-8"))
+        samples = json.loads((output_path / "samples.json").read_text(encoding="utf-8"))
+        assert list(results["results"]) == [task_name]
+        assert list(samples) == [task_name]
+
+    eval_config.do_run_evaluation({**config, "tasks": [task_names[0]]})
+    assert json.loads((output_paths[1] / "samples.json").read_text(encoding="utf-8")) == {
+        task_names[1]: [{"task": task_names[1]}]
+    }
 
 
 def test_evaluation_defaults_to_fresh_run_and_resume_is_opt_in(
@@ -1083,10 +1141,11 @@ def test_analysis_selects_latest_task_across_canonical_and_legacy_paths(
         / "gemma4_4b"
         / "full_C1_kuatia"
         / "english_benchmarks"
+        / "english_copa"
         / "results.json"
     )
     legacy_path = (
-        canonical_path.parent
+        canonical_path.parents[1]
         / "single_benchmark"
         / "english_copa_acc"
         / "results.json"
@@ -1131,17 +1190,17 @@ def test_analysis_selects_latest_task_across_canonical_and_legacy_paths(
         str(evaluation_root), ("gemma4_4b",), ("experiments",)
     )
     assert len(rows) == 1
-    assert rows[0]["english_copa_acc"] == 0.7
+    assert rows[0]["english_copa_acc"] == 0.5
     counts = analyze_eval_results.collect_metric_sample_counts(
         str(evaluation_root), ("gemma4_4b",), ("experiments",)
     )
-    assert counts["english_copa_acc"] == 700
+    assert counts["english_copa_acc"] == 500
     technical_rows = analyze_eval_results.technical_sheet_rows(
         str(evaluation_root), ("gemma4_4b",), ("experiments",)
     )
     assert len(technical_rows) == 1
-    assert technical_rows[0]["num_fewshot"] == 2
-    assert technical_rows[0]["instances"] == 700
+    assert technical_rows[0]["num_fewshot"] == 0
+    assert technical_rows[0]["instances"] == 500
 
     write_result(canonical_path, "2026-10-03T00:00:00+00:00", 0.8, 1)
     rows = analyze_eval_results.analyze_results(
@@ -1158,9 +1217,12 @@ def test_analysis_prefers_canonical_result_on_timestamp_tie(tmp_path: Path) -> N
         / "gemma4_4b"
         / "base"
         / "english_benchmarks"
+        / "english_copa"
         / "results.json"
     )
-    legacy_path = canonical_path.parent / "single_benchmark" / "english_copa" / "results.json"
+    legacy_path = (
+        canonical_path.parents[1] / "single_benchmark" / "english_copa" / "results.json"
+    )
     for path, value in ((canonical_path, 0.8), (legacy_path, 0.4)):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
@@ -1178,6 +1240,54 @@ def test_analysis_prefers_canonical_result_on_timestamp_tie(tmp_path: Path) -> N
         str(evaluation_root), ("gemma4_4b",), ("experiments",)
     )
     assert rows[0]["english_copa_acc"] == 0.8
+
+
+def test_analysis_falls_back_to_legacy_result_when_canonical_is_missing(
+    tmp_path: Path,
+) -> None:
+    evaluation_root = tmp_path / "evaluation"
+    legacy_path = (
+        evaluation_root / "experiments" / "gemma4_4b" / "base"
+        / "english_benchmarks" / "single_benchmark" / "english_copa" / "results.json"
+    )
+    legacy_path.parent.mkdir(parents=True)
+    legacy_path.write_text(
+        json.dumps({"results": {"english_copa": {"acc,none": 0.64}}}),
+        encoding="utf-8",
+    )
+
+    rows = analyze_eval_results.analyze_results(
+        str(evaluation_root), ("gemma4_4b",), ("experiments",)
+    )
+    assert rows[0]["english_copa_acc"] == 0.64
+
+
+def test_analysis_reports_shared_group_metric_once_across_task_files(
+    tmp_path: Path,
+) -> None:
+    evaluation_root = tmp_path / "evaluation"
+    variant_path = evaluation_root / "experiments" / "gemma4_4b" / "base"
+    for index, task_name in enumerate(("english_copa", "english_wnli"), start=1):
+        result_path = (
+            variant_path / "english_benchmarks" / task_name / "results.json"
+        )
+        result_path.parent.mkdir(parents=True)
+        result_path.write_text(
+            json.dumps({
+                "date": f"2026-10-0{index}T00:00:00+00:00",
+                "results": {task_name: {"acc,none": 0.5}},
+                "groups": {"shared_group": {"acc,none": index / 10}},
+                "group_subtasks": {"shared_group": ["english_copa", "english_wnli"]},
+            }),
+            encoding="utf-8",
+        )
+
+    artifacts = analyze_eval_results.selected_result_artifacts(
+        str(evaluation_root), ("gemma4_4b",), ("experiments",)
+    )
+    group_artifacts = [data for _, data in artifacts if "shared_group" in data.get("groups", {})]
+    assert len(group_artifacts) == 1
+    assert group_artifacts[0]["groups"]["shared_group"]["acc,none"] == 0.2
 
 
 def test_single_benchmark_configs_use_task_specific_output_paths() -> None:
@@ -1205,9 +1315,35 @@ def test_single_benchmark_configs_use_task_specific_output_paths() -> None:
     }
     assert all(
         config["output_path"].endswith(
-            "/single_benchmark/guarani_global_mmlu_lite"
+            "/guarani_benchmarks/guarani_global_mmlu_lite"
         )
         for config in configs
+    )
+
+    flores_task = "guarani_flores_plus_eng_to_grn"
+    flores_config = {
+        "output_path": "/outputs/evaluation/experiments/gemma4_12b/base/flores_plus",
+        "metadata": {"suite": "flores_plus"},
+    }
+    assert eval_config.task_result_output_path(flores_config, flores_task).endswith(
+        f"/base/{flores_task}"
+    )
+
+
+def test_language_filter_uses_the_profile_task_output_path() -> None:
+    task_name = "spanish_global_mmlu_lite"
+    config = {
+        "output_path": "/outputs/evaluation/experiments/gemma4_12b/base/global_mmlu_lite",
+        "metadata": {"suite": "global_mmlu_lite"},
+        "tasks": ["guarani_global_mmlu_lite", task_name],
+    }
+
+    filtered = eval_profile.filter_config_for_language(config, "es")
+
+    assert filtered is not None
+    assert filtered["tasks"] == [task_name]
+    assert eval_config.task_result_output_path(filtered, task_name).endswith(
+        f"/spanish_benchmarks/{task_name}"
     )
 
 
@@ -1526,6 +1662,42 @@ def test_benchmark_stderr_uses_the_selected_fallback_metric() -> None:
     assert analyze_eval_results.benchmark_standard_error(
         {"fallback_acc": 0.4, "fallback_acc_stderr": "N/A"}, spec
     ) is None
+
+
+def test_mgsm_reports_only_flexible_extract_metric(tmp_path: Path) -> None:
+    evaluation_root = tmp_path / "evaluation"
+    result_path = (
+        evaluation_root / "experiments" / "gemma4_4b" / "base"
+        / "guarani_benchmarks" / "guarani_mgsm_direct" / "results.json"
+    )
+    data = {
+        "metadata": {
+            "profile": "experiments",
+            "model_key": "gemma4_4b",
+            "variant": "base",
+        },
+        "results": {
+            "guarani_mgsm_direct": {
+                "exact_match,remove_whitespace": 0.41,
+                "exact_match_stderr,remove_whitespace": 0.02,
+                "exact_match,flexible-extract": 0.53,
+                "exact_match_stderr,flexible-extract": 0.03,
+                "exact_match": 0.47,
+            },
+            "guarani_wnli": {"acc,none": 0.7},
+        },
+        "groups": {},
+    }
+
+    rows = analyze_eval_results.extract_result_records(
+        str(result_path), str(evaluation_root), data
+    )
+    assert len(rows) == 1
+    assert rows[0]["guarani_mgsm_direct_exact_match_flexible_extract"] == 0.53
+    assert rows[0]["guarani_mgsm_direct_exact_match_flexible_extract_stderr"] == 0.03
+    assert "guarani_mgsm_direct_exact_match_remove_whitespace" not in rows[0]
+    assert "guarani_mgsm_direct_exact_match" not in rows[0]
+    assert rows[0]["guarani_wnli_acc"] == 0.7
 
 
 def test_language_average_standard_error_propagates_available_metrics() -> None:

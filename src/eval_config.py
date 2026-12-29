@@ -314,6 +314,65 @@ TASK_RESULT_FIELDS = (
     'n-samples',
 )
 
+LANGUAGE_BENCHMARK_SUITES = {
+    'english_benchmarks': 'en',
+    'spanish_benchmarks': 'es',
+    'guarani_benchmarks': 'gn',
+}
+MULTILINGUAL_BENCHMARK_SUITES = {
+    'global_mmlu_lite',
+    'belebele',
+    'multiwikiqa',
+    'include_2_0',
+    'flores_plus',
+}
+
+
+def task_result_output_path(config: dict[str, Any], task_name: str) -> str:
+    """Return the canonical result directory for one benchmark task."""
+    suite_name = str((config.get('metadata') or {}).get('suite') or '')
+    output_path = os.path.normpath(str(config['output_path']))
+    benchmark_suites = set(LANGUAGE_BENCHMARK_SUITES) | MULTILINGUAL_BENCHMARK_SUITES
+    if suite_name not in benchmark_suites:
+        return output_path
+
+    # Benchmark-only configs may already point at their canonical task folder.
+    if os.path.basename(output_path) == task_name:
+        parent_name = os.path.basename(os.path.dirname(output_path))
+        if parent_name in LANGUAGE_BENCHMARK_SUITES or suite_name == 'flores_plus':
+            return output_path
+
+    variant_path = os.path.dirname(output_path)
+    if suite_name == 'flores_plus':
+        return os.path.join(variant_path, task_name)
+
+    language = LANGUAGE_BENCHMARK_SUITES.get(suite_name)
+    if language is None:
+        name = task_name.lower()
+        if name.startswith(('guarani_', 'gn_')) or any(
+            marker in name for marker in ('_grn', '_gn', 'grn_to_', 'gn_to_')
+        ):
+            language = 'gn'
+        elif name.startswith(('spanish_', 'es_', 'spa_')) or any(
+            marker in name for marker in ('_es', '_spa', 'spa_latn', 'spa_to_')
+        ):
+            language = 'es'
+        elif name.startswith(('english_', 'en_', 'eng_')) or any(
+            marker in name for marker in ('_en', '_eng', 'eng_latn', 'eng_to_')
+        ):
+            language = 'en'
+        else:
+            raise ValueError(
+                f'Cannot infer benchmark language for task {task_name!r} '
+                f'in suite {suite_name!r}.'
+            )
+    language_dir = {
+        'en': 'english_benchmarks',
+        'es': 'spanish_benchmarks',
+        'gn': 'guarani_benchmarks',
+    }[language]
+    return os.path.join(variant_path, language_dir, task_name)
+
 
 def _task_related_keys(
     task_names: set[str], *group_subtask_maps: Any
@@ -1458,6 +1517,11 @@ def do_run_evaluation(config: dict[str, Any], *, resume: bool = False) -> None:
     Returns:
         None.
     """
+    suite_name = str((config.get('metadata') or {}).get('suite') or '')
+    if suite_name in set(LANGUAGE_BENCHMARK_SUITES) | MULTILINGUAL_BENCHMARK_SUITES:
+        _do_run_benchmark_tasks(config, resume=resume)
+        return
+
     task_manager = TaskManager(include_path=config.get('include_path'))
     seed = config.get('seed')
     configured_tasks = [str(task) for task in config.get('tasks', [])]
@@ -1552,6 +1616,116 @@ def do_run_evaluation(config: dict[str, Any], *, resume: bool = False) -> None:
     _write_resume_state(
         output_path, configured_tasks, fingerprint, updates=skip_updates
     )
+    if not configured_tasks:
+        print('[skip] no evaluation tasks configured', flush=True)
+
+
+def _do_run_benchmark_tasks(config: dict[str, Any], *, resume: bool) -> None:
+    """Write benchmark tasks independently while reusing one suite model."""
+    task_manager = TaskManager(include_path=config.get('include_path'))
+    configured_tasks = [str(task) for task in config.get('tasks', [])]
+    _, skipped_tasks = available_tasks(config)
+    skipped_by_name = {str(item['task']): item for item in skipped_tasks}
+    task_overrides = config.get('task_overrides') or {}
+    model_instance = None
+
+    for task_name in configured_tasks:
+        task_config = dict(config)
+        task_output_path = task_result_output_path(config, task_name)
+        task_config['output_path'] = task_output_path
+        task_config['tasks'] = [task_name]
+        task_config['task_overrides'] = (
+            {task_name: task_overrides[task_name]}
+            if task_name in task_overrides else {}
+        )
+        fingerprint = evaluation_config_fingerprint(task_config)
+        skipped = skipped_by_name.get(task_name)
+
+        if skipped is not None:
+            _write_resume_state(
+                task_output_path,
+                [task_name],
+                fingerprint,
+                reset=not resume,
+                updates={task_name: {
+                    'status': 'skipped',
+                    'skip_reason': skipped.get('reason'),
+                    'paths': skipped.get('paths', []),
+                }},
+            )
+            continue
+
+        completed = prepare_resume_state(task_config, [task_name], resume=resume)
+        if task_name in completed:
+            print(f'[resume] {task_name}: already complete', flush=True)
+            continue
+        _write_resume_state(
+            task_output_path,
+            [task_name],
+            fingerprint,
+            updates={task_name: {'status': 'running'}},
+        )
+        try:
+            task_spec = resolve_task_specs_for_evaluation(
+                [task_name],
+                task_config['task_overrides'] or None,
+                task_manager,
+                include_path=config.get('include_path'),
+                cache_path=config.get('cache_path'),
+            )[0]
+            if model_instance is None:
+                model_instance = create_lm_instance(config)
+            results = lm_eval.simple_evaluate(
+                model=model_instance,
+                model_args=config.get('model_args'),
+                tasks=[task_spec],
+                num_fewshot=None,
+                batch_size=config.get('batch_size'),
+                max_batch_size=config.get('max_batch_size'),
+                device=config.get('device'),
+                cache_requests=bool(config.get('cache_requests', False)),
+                rewrite_requests_cache=bool(config.get('rewrite_requests_cache', False)),
+                delete_requests_cache=bool(config.get('delete_requests_cache', False)),
+                limit=config.get('limit'),
+                bootstrap_iters=int(config.get('bootstrap_iters', 100000)),
+                check_integrity=bool(config.get('check_integrity', False)),
+                write_out=bool(config.get('write_out', False)),
+                log_samples=bool(config.get('log_samples', False)),
+                system_instruction=config.get('system_instruction'),
+                apply_chat_template=config.get('apply_chat_template', False),
+                fewshot_as_multiturn=bool(config.get('fewshot_as_multiturn', True)),
+                gen_kwargs=config.get('gen_kwargs'),
+                task_manager=task_manager,
+                predict_only=bool(config.get('predict_only', False)),
+                random_seed=config.get('seed'),
+                numpy_random_seed=config.get('seed'),
+                torch_random_seed=config.get('seed'),
+                fewshot_random_seed=config.get('seed'),
+                confirm_run_unsafe_code=bool(config.get('confirm_run_unsafe_code', False)),
+                metadata=config.get('metadata'),
+            )
+            if results is not None:
+                if task_name in MGSM_COT_TASKS:
+                    _record_mgsm_lengths(results, task_name, model_instance)
+                write_results(
+                    task_output_path,
+                    results,
+                    executed_tasks=[task_name],
+                    skipped_tasks=[],
+                    expected_tasks=[task_name],
+                    config_fingerprint=fingerprint,
+                )
+        except Exception as exc:
+            _write_resume_state(
+                task_output_path,
+                [task_name],
+                fingerprint,
+                updates={task_name: {
+                    'status': 'failed', 'last_error': str(exc)[:1000],
+                }},
+            )
+            raise
+
     if not configured_tasks:
         print('[skip] no evaluation tasks configured', flush=True)
 

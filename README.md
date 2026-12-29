@@ -594,9 +594,14 @@ python -m src.eval_benchmark --model <model_key> --benchmark flores --source_lan
 python -m src.analyze_eval_results --model <model_key> --model another_model_key --profile experiments
 ```
 
-The evaluation profile runner writes per-variant evaluation results; it does not
-generate summary tables. Run the analyzer after the profile finishes to produce the
-summary and perplexity comparison reports.
+The evaluation profile runner writes benchmark results per task under each variant's
+`english_benchmarks`, `spanish_benchmarks`, or `guarani_benchmarks` directory.
+FLORES tasks are stored directly under the variant directory. Perplexity and
+instruction results remain in their suite directories. The runner does not generate
+summary tables; run the analyzer after the profile finishes to produce the summary
+and perplexity comparison reports. The analyzer prefers task-level benchmark files
+and falls back to previous suite-level and single-run files only when a canonical
+task result is absent.
 
 The benchmark comparison table can be restricted to one evaluation language:
 

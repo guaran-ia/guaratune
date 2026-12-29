@@ -490,6 +490,17 @@ def clean_metric_name(metric_name: str) -> str:
     return f'{metric_base}_{filter_slug}{stderr_suffix}'
 
 
+def should_report_metric(task_name: str, metric_name: str) -> bool:
+    """Return whether an lm-eval metric belongs in generated reports."""
+    if 'mgsm' not in task_name.lower():
+        return True
+
+    metric_base, separator, filter_name = metric_name.partition(',')
+    metric_base = metric_base.removesuffix('_stderr')
+    filter_name = filter_name.removesuffix('_stderr') if separator else ''
+    return metric_base == 'exact_match' and filter_name == 'flexible-extract'
+
+
 def task_suffix(task_name: str) -> str:
     """Normalize task names for compact metric columns.
 
@@ -682,10 +693,14 @@ def result_artifact_timestamp(data: dict[str, Any], path: str, task_name: str | 
     return os.path.getmtime(path)
 
 
-def is_legacy_single_result(path: str, evaluation_root: str) -> bool:
-    """Return whether a result file belongs to the former single-run layout."""
+def is_canonical_task_result(path: str, evaluation_root: str) -> bool:
+    """Return whether a result file uses the new language/task layout."""
     parts = os.path.relpath(path, evaluation_root).split(os.sep)
-    return 'single_benchmark' in parts
+    if len(parts) == 6 and parts[3] in {
+        'english_benchmarks', 'spanish_benchmarks', 'guarani_benchmarks'
+    }:
+        return parts[4] not in {'single_language', 'single_benchmark'}
+    return len(parts) == 5 and parts[3].startswith('guarani_flores_plus_')
 
 
 def selected_result_artifacts(
@@ -694,7 +709,7 @@ def selected_result_artifacts(
     profile_names: tuple[str, ...],
 ) -> list[tuple[str, dict[str, Any]]]:
     """Return task-filtered artifacts, selecting the latest result for each task."""
-    candidates: dict[tuple[Any, ...], tuple[float, int, str, str | None]] = {}
+    candidates: dict[tuple[Any, ...], tuple[int, float, str, str | None]] = {}
     loaded: dict[str, dict[str, Any]] = {}
 
     for path in discover_result_paths(evaluation_root, model_keys, profile_names):
@@ -710,7 +725,6 @@ def selected_result_artifacts(
             str(metadata.get('profile') or path_metadata['profile']),
             str(metadata.get('model_key') or path_metadata['model_key']),
             str(metadata.get('variant') or path_metadata['variant']),
-            str(path_metadata['suite']),
         )
         results = data.get('results', {})
         groups = data.get('groups', {})
@@ -728,13 +742,13 @@ def selected_result_artifacts(
         if not task_names:
             task_names.add(None)
 
-        legacy_priority = 0 if is_legacy_single_result(path, evaluation_root) else 1
+        canonical_priority = int(is_canonical_task_result(path, evaluation_root))
         for raw_task_name in task_names:
             task_name = str(raw_task_name) if raw_task_name is not None else None
             key = (*identity, task_name)
             order = (
+                canonical_priority,
                 result_artifact_timestamp(data, path, task_name),
-                legacy_priority,
                 path,
             )
             if key not in candidates or order > candidates[key][:3]:
@@ -743,7 +757,7 @@ def selected_result_artifacts(
     selected_by_path: dict[str, set[str | None]] = defaultdict(set)
     identity_winners: dict[tuple[Any, ...], tuple[str, str | None]] = {}
     for key, (_, _, path, task_name) in candidates.items():
-        identity = key[:4]
+        identity = key[:3]
         if task_name is None:
             identity_winners[identity] = (path, None)
         else:
@@ -799,7 +813,10 @@ def metadata_from_path(result_path: str, evaluation_root: str) -> dict[str, str 
         metadata['profile'] = rel_parts[0]
         metadata['model_key'] = rel_parts[1]
         metadata['variant'] = rel_parts[2]
-        metadata['suite'] = rel_parts[3]
+        if len(rel_parts) == 5 and rel_parts[3].startswith('guarani_flores_plus_'):
+            metadata['suite'] = 'flores_plus'
+        else:
+            metadata['suite'] = rel_parts[3]
 
     return metadata
 
@@ -904,7 +921,9 @@ def extract_result_records(
             task_row = global_metrics
 
         for raw_metric, value in task_metrics.items():
-            if is_metric_key(raw_metric, value):
+            if is_metric_key(raw_metric, value) and should_report_metric(
+                task_name, str(raw_metric)
+            ):
                 metric_name = clean_metric_name(raw_metric)
                 task_row[result_metric_column(task_name, metric_name)] = value
 
@@ -1472,7 +1491,9 @@ def collect_metric_sample_counts(
             if not isinstance(metric_counts, dict):
                 metric_counts = {}
             for raw_metric, value in task_metrics.items():
-                if is_metric_key(raw_metric, value):
+                if is_metric_key(raw_metric, value) and should_report_metric(
+                    str(task_name), str(raw_metric)
+                ):
                     metric_count = count
                     if metric_count is None:
                         metric_count = result_sample_count(

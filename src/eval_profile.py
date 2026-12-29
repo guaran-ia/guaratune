@@ -90,7 +90,7 @@ def task_matches_language(task_name: str, suite_name: str, language: str) -> boo
 def filter_config_for_language(
     config: dict[str, Any], language: str
 ) -> dict[str, Any] | None:
-    """Keep the selected language's tasks and isolate their result artifacts."""
+    """Keep only the tasks matching the selected language."""
     suite = str((config.get('metadata') or {}).get('suite') or '')
     tasks = [str(task) for task in config.get('tasks', [])]
     selected_tasks = [
@@ -106,9 +106,6 @@ def filter_config_for_language(
         filtered['task_overrides'] = {
             task: value for task, value in overrides.items() if task in selected_tasks
         }
-    filtered['output_path'] = os.path.join(
-        str(config['output_path']), 'single_language', language
-    )
     return filtered
 
 
